@@ -931,34 +931,25 @@ def mcp_tool_prefix_from_config(config: dict) -> str:
     return "mcp"
 ```
 
-`name` 优先，`alias` 兜底，都没有就退化成裸 `mcp`。这意味着**两个都没配 `name` 的 server 会共享 `mcp` 前缀**——它们的同名工具就要靠 §6.1 的哈希后缀去重了。配了 `name` 不只是好看，是在避免撞名。
+`name` 优先，`alias` 兜底。未命名的 server 保留裸 `mcp` 前缀，其出站白名单标识为 `mcp:mcp`。同一配置中的每个 server 都必须有唯一的有效白名单标识：比较完整的 `mcp:<名称>` 时会去掉两端空白、转为小写，再去掉末尾的点。例如 `docs` 和 `DOCS.` 冲突，未命名的 server 也与显式命名为 `mcp` 的 server 冲突。直连注册、连接池和配置发现都会在连接前拒绝整组冲突配置，错误指出需要修改的两个配置索引。
+
+直连注册读取当前配置的策略；连接池按发现结果保存的配置索引读取策略，即使前面的 server 连接失败，也不会串用权限。
 
 ### 9.5 日志摘要的四类脱敏
 
-`mcp_server_log_summary()` 是唯一允许把 server 配置写进日志的通道。它的 docstring 说明了危险来源：
-
-> `command` reduces to its executable name and `url` strips any query string and embedded credentials: command arguments and URL query parameters **routinely carry tokens** that must never reach a log.
+`mcp_server_log_summary()` 为注册日志和发现 API 提供相同的端点摘要。发现成功和失败都只展示 URL 的来源（协议、主机和可选端口）。
 
 | 字段 | 处理 | 结果示例 |
 |---|---|---|
 | `command` | `_redact_command` → 只留 `argv[0]` | `["npx","-y","@x/server","--key=SECRET"]` → `"npx"` |
-| `url` | `_redact_url` → 剥 query、fragment、userinfo | `https://u:p@h/mcp?token=X` → `https://h/mcp` |
+| `url` | `_redact_url` → 去掉 userinfo、路径、query 和 fragment | `https://u:p@h/mcp?token=X` → `https://h` |
 | `headers` | **只留排序后的键名** | `{"Authorization": "Bearer X"}` → `["Authorization"]` |
 | `env` | **只留排序后的键名** | `{"API_KEY": "X"}` → `["API_KEY"]` |
 | `type` / `name` / `alias` / `timeout` | 原样保留 | 这四个不含凭据 |
 
 `headers` 和 `env` 只记键名是很聪明的取舍：排错时你需要知道"有没有传 Authorization"，但永远不需要知道它的值。
 
-`_redact_url` 里还藏了一个边界处理：
-
-```python
-try:
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
-except ValueError:
-    # Malformed port in the netloc: keep the host only, never the
-    # credentials, and never fail the redaction path on user input.
-    netloc = host
-```
+IPv6 主机保留方括号，显式端口（包括 `0`）保留。无效端口则省略。
 
 访问 `parsed.port` 在端口号畸形时（`https://h:99999/`）会抛 `ValueError`。如果不接住，**脱敏函数本身会崩溃**——而它崩溃的场景恰恰是在记录一条含凭据的日志。注释里 "never fail the redaction path on user input" 说的就是这条：脱敏路径必须比它保护的数据更健壮。同样地，`urlsplit` 本身失败时返回 `"<invalid-url>"` 而不是原串。
 
@@ -1024,6 +1015,8 @@ class MCPSessionExpiredError(RuntimeError): ...  # HTTP 会话过期
 ```
 
 `MCPSessionExpiredError` 是 Streamable HTTP 特有的——server 可以让 `Mcp-Session-Id` 失效，客户端要重新初始化而不是当成普通错误。
+
+其他 HTTP 状态错误只报告状态码和服务来源（协议、主机、端口），避免把端点路径或查询参数带入工具结果。
 
 三个异常都继承 `RuntimeError` 而不是自定义基类。这样即使调用方只写了 `except RuntimeError`，也不会漏掉 MCP 的失败；想精细处理时再按具体类型分支。
 

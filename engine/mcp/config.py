@@ -42,6 +42,7 @@ async def register_configured_mcp_tools(
     mcp_servers = profile_config.get("mcp_servers", [])
     if not isinstance(mcp_servers, list) or not mcp_servers:
         return MCPRegistration()
+    validate_mcp_destinations(mcp_servers)
     valid_servers = [server for server in mcp_servers if isinstance(server, dict)]
     if session_pool is not None and session_id:
         try:
@@ -54,13 +55,7 @@ async def register_configured_mcp_tools(
                 await session_pool.evict(session_id)
 
             for server in servers:
-                srv_cfg = next(
-                    (
-                        s for s in valid_servers
-                        if mcp_tool_prefix_from_config(s) == server.prefix
-                    ),
-                    {},
-                )
+                srv_cfg = valid_servers[server.config_index]
                 registered_tools += await register_mcp_tools_with_prefix(
                     tool_registry,
                     server.client,
@@ -78,7 +73,7 @@ async def register_configured_mcp_tools(
                 registered_tools=registered_tools,
             )
         except Exception:
-            logger.exception("failed to register session MCP tools (agent=%s)", agent_id)
+            logger.error("failed to register session MCP tools (agent=%s)", agent_id)
         return MCPRegistration()
     try:
         from engine.mcp.client import (
@@ -110,7 +105,7 @@ async def register_configured_mcp_tools(
                 ),
             )
         except Exception:
-            logger.exception(
+            logger.error(
                 "failed to register MCP server (agent=%s, server=%r)",
                 agent_id, mcp_server_log_summary(srv),
             )
@@ -212,12 +207,28 @@ def mcp_tool_prefix_from_config(config: dict) -> str:
     return "mcp"
 
 
+def validate_mcp_destinations(configured_servers: list) -> None:
+    """Reject ambiguous allowlist identities before starting any transports."""
+    seen: dict[str, int] = {}
+    for index, config in enumerate(configured_servers):
+        if not isinstance(config, dict):
+            continue
+        # Registration removes the "mcp_" prefix; bare "mcp" stays "mcp".
+        marker = mcp_tool_prefix_from_config(config).removeprefix("mcp_")
+        # EgressAllowlist.allows normalizes the whole scoped target.
+        destination = f"mcp:{marker}".strip().lower().rstrip(".")
+        if destination in seen:
+            raise ValueError(
+                f"duplicate MCP destination in mcp_servers[{seen[destination]}] "
+                f"and mcp_servers[{index}]; give each server a unique name or alias"
+            )
+        seen[destination] = index
+
+
 def mcp_server_log_summary(config: dict) -> dict[str, object]:
     """Build a safe-to-log summary of an MCP server config (no secret values).
 
-    ``command`` reduces to its executable name and ``url`` strips any query
-    string and embedded credentials: command arguments and URL query
-    parameters routinely carry tokens that must never reach a log.
+    ``command`` reduces to its executable name and ``url`` to its origin.
     """
     summary: dict[str, object] = {}
     for key in ("type", "name", "alias", "timeout"):

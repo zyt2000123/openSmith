@@ -2,11 +2,23 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.services import mcp_service as mcp_service_module
 from app.services.mcp_service import McpService
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_duplicate_destinations_before_inspection(monkeypatch, tmp_path):
+    (tmp_path / "config.yaml").write_text("mcp_servers:\n  - name: docs\n  - alias: DOCS.\n")
+    monkeypatch.setattr(mcp_service_module, "AGENT_DIR", tmp_path)
+    monkeypatch.setattr(McpService, "_inspect_server", lambda *args: pytest.fail("inspected"))
+    result = await McpService().list_servers()
+    assert len(result) == 1
+    assert result[0].name == "config" and result[0].status == "error"
+    assert "duplicate MCP destination" in result[0].error
 
 
 @pytest.mark.asyncio
@@ -161,3 +173,48 @@ async def test_mcp_service_reports_a_discovery_timeout_and_closes_the_client(
     assert result[0].status == "error"
     assert "timed out" in (result[0].error or "")
     assert closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["transport", "connect", "list_tools", "close"])
+async def test_discovery_failure_returns_only_public_diagnostic(monkeypatch, stage):
+    failure = ValueError(f"sample {stage} detail")
+    factory = Mock(return_value=object())
+    client = AsyncMock()
+    if stage == "transport":
+        factory.side_effect = failure
+    else:
+        getattr(client, stage).side_effect = failure
+    monkeypatch.setattr(mcp_service_module, "mcp_transport_from_config", factory)
+    monkeypatch.setattr(mcp_service_module, "MCPClient", Mock(return_value=client))
+
+    server = await McpService()._inspect_server({"name": "demo", "command": ["demo", "argument"]}, 0)
+
+    assert server.status == "error"
+    assert server.error == "MCP discovery failed"
+    assert server.command == ["demo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "expected"), [
+    ({"type": "sample"}, "unsupported MCP transport type"),
+    ({"type": "stdio"}, "invalid MCP transport configuration"),
+])
+async def test_transport_validation_keeps_specific_diagnostics(config, expected):
+    server = await McpService()._inspect_server(config, 0)
+    assert server.error == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["connected", "error"])
+async def test_discovery_url_metadata_contains_only_origin(monkeypatch, status):
+    client = AsyncMock()
+    client.list_tools.return_value = []
+    if status == "error":
+        client.connect.side_effect = ValueError("sample failure")
+    monkeypatch.setattr(mcp_service_module, "MCPClient", Mock(return_value=client))
+    server = await McpService()._inspect_server(
+        {"url": "https://user:pass@[2001:db8::1]:8443/demo/route?q=sample#part"}, 0,
+    )
+    assert server.status == status
+    assert server.url == "https://[2001:db8::1]:8443"

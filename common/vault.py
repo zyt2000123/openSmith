@@ -17,7 +17,8 @@ import re
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -134,6 +135,20 @@ class VaultStore:
             vault_path if vault_path is not None else Path.home() / ".agent-smith" / "vault.json"
         ).expanduser()
 
+    @contextmanager
+    def _mutation_lock(self) -> Iterator[None]:
+        import fcntl
+
+        # Atomic replacement changes the vault inode. Its directory stays stable,
+        # including during the first write when there is no vault file yet.
+        _ensure_private_dir(self.path.parent)
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def _load_raw(self) -> dict[str, VaultEntry]:
         if not self.path.exists() and not self.path.is_symlink():
             return {}
@@ -243,7 +258,6 @@ class VaultStore:
         for domain in clean_domains:
             if domain in {"*", "*.*"} or (domain.startswith("*.") and "." not in domain[2:]):
                 raise VaultError(f"Overly broad vault allowed_domain rejected: {domain!r}")
-        entries = self._load_raw()
         entry = VaultEntry(
             name=name,
             value=value,
@@ -252,18 +266,21 @@ class VaultStore:
             allowed_domains=clean_domains,
             updated_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         )
-        entries[name] = entry
-        self._save_raw(entries)
+        with self._mutation_lock():
+            entries = self._load_raw()
+            entries[name] = entry
+            self._save_raw(entries)
         return entry.metadata()
 
     def delete_secret(self, name: str) -> bool:
         validate_vault_key_name(name)
-        entries = self._load_raw()
-        if name not in entries:
-            return False
-        del entries[name]
-        self._save_raw(entries)
-        return True
+        with self._mutation_lock():
+            entries = self._load_raw()
+            if name not in entries:
+                return False
+            del entries[name]
+            self._save_raw(entries)
+            return True
 
     def _check_entry_scope(
         self,

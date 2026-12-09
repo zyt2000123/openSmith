@@ -4,18 +4,54 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 from pathlib import Path
 
 import pytest
 
-from common.sensitive_rules import runtime_credential_paths
+from common.sensitive_rules import (
+    build_sbpl_sensitive_deny_clauses,
+    is_sensitive_path,
+    runtime_credential_paths,
+)
 from engine.safety.tool_guard import FileGuard
 from engine.sandbox import (
     MacOSSeatbeltEnvironment,
     SandboxProfileConfig,
     resolve_sandbox_profile,
 )
+
+
+@pytest.mark.parametrize(("relative", "ordinary_read", "sandbox_deny"), [
+    (".env", True, True),
+    ("src/.env.local", True, True),
+    (".envrc", True, True),
+    ("src/.EnV_notes", True, True),
+    (".ENV.EXAMPLE", False, True),
+    ("src/.env.template", False, True),
+    ("src/.env.sample", False, True),
+    ("src/.envrc.env.sample", False, True),
+    ("src/settings.env", False, False),
+    (".env_notes/readme.txt", False, False),
+    ("src/env_notes", False, False),
+    ("src/.NpMrC", True, True),
+    ("src/sample.PeM", True, True),
+    ("src/backup-ID_Ed25519-old", True, True),
+    (".SsH/readme", True, True),
+    ("src/.CoNfIg/Gh/readme", True, True),
+    ("library/KEYCHAINS/readme", True, True),
+    (".GiT/Config.Worktree", True, True),
+    ("src/xid_rsa", False, False),
+    ("src/sample.pem.txt", False, False),
+])
+def test_seatbelt_sensitive_policy(relative: str, ordinary_read: bool, sandbox_deny: bool) -> None:
+    path = Path(relative)
+    assert is_sensitive_path(path) is ordinary_read
+    assert is_sensitive_path(path, include_env_templates=True) is sandbox_deny
+    # Evaluate the emitted root-relative regexes without launching a sandbox.
+    patterns = re.findall(r'#"([^"]+)"', build_sbpl_sensitive_deny_clauses())
+    assert any(re.match(pattern, "/" + relative) for pattern in patterns) is sandbox_deny
 
 
 def test_sandbox_profile_config_rejects_unknown_keys_and_invalid_values() -> None:

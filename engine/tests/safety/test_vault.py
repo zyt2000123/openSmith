@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import multiprocessing
 import os
 import stat
 import sys
 import urllib.parse
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -20,6 +22,43 @@ from engine.safety.tool_guard import ToolGuard
 from engine.sandbox import MacOSSeatbeltEnvironment
 from engine.tool.interface import ToolCall
 from engine.tool.registry import ToolRegistry
+
+
+def _mutate_vault(path: Path, start: Barrier, deleting: bool) -> None:
+    store = VaultStore(path)
+    for index in range(8):
+        start.wait(timeout=10)
+        if deleting:
+            assert store.delete_secret(f"OLD_{index}")
+        else:
+            store.set_secret(f"NEW_{index}", "sample value")
+
+
+def test_concurrent_vault_sets_and_deletes(tmp_path: Path) -> None:
+    path = tmp_path / "vault.json"
+    store = VaultStore(path)
+    for index in range(8):
+        store.set_secret(f"OLD_{index}", "sample value")
+
+    ctx = multiprocessing.get_context("spawn")
+    start = ctx.Barrier(2)
+    workers = [
+        ctx.Process(target=_mutate_vault, args=(path, start, deleting))
+        for deleting in (True, False)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(timeout=20)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+            worker.join()
+
+    assert set(store.all_entries()) == {f"NEW_{index}" for index in range(8)}
 
 
 def test_vault_store_permissions_symlink_rejection_and_metadata(tmp_path: Path) -> None:

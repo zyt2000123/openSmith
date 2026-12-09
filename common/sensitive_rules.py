@@ -63,8 +63,8 @@ GIT_CREDENTIAL_FILES: frozenset[str] = frozenset({
     "credentials",
 })
 
-# 7. SSH private key basename shape — written as POSIX ERE so the exact same
-# pattern is compiled by both macOS Seatbelt regcomp and Python `re`.
+# 7. SSH private key basename shape, shared by Python and the ASCII-folded
+# POSIX ERE emitted for macOS Seatbelt.
 SSH_KEY_NAME_POSIX_ERE: str = r"([^/]*[-_.])?id_(rsa|dsa|ecdsa|ed25519)([-_.][^/]*)?"
 SSH_KEY_NAME_RE: re.Pattern[str] = re.compile(
     rf"^{SSH_KEY_NAME_POSIX_ERE}$",
@@ -157,7 +157,7 @@ def is_sensitive_path(
     name = path.name.lower()
     if not name:
         return False
-    if include_env_templates and (name == ".env" or name.startswith(".env.")):
+    if include_env_templates and name.startswith(".env"):
         return True
     if is_sensitive_read_name(name):
         return True
@@ -233,37 +233,30 @@ def build_sbpl_sensitive_deny_clauses(root_param: str = "WORKSPACE") -> str:
         name.lstrip(".") for name in sorted(CREDENTIAL_CONFIG_FILES)
     )
     ext_alternation = "|".join(ext.lstrip(".") for ext in PRIVATE_KEY_EXTENSIONS)
-    return (
+    pair_alternation = "|".join(
+        re.escape(parent) + "/" + re.escape(child)
+        for parent, child in sorted(CREDENTIAL_PATH_PAIRS)
+    )
+    patterns = (
+        r"/(.*/)?\.env([^/]*$|\.)",  # Includes descendants of `.env.*` dirs.
+        rf"/(.*/)?\.({dir_alternation})(/|$)",
+        rf"/(.*/)?({pair_alternation})(/|$)",
+        rf"/.*\.({ext_alternation})$",
+        rf"/(.*/)?{SSH_KEY_NAME_POSIX_ERE}$",
+        r"/(.*/)?\.git(/|$)",
+        rf"/(.*/)?\.({config_alternation})$",
+    )
+    # In these POSIX EREs all letters are literals. Fold them without
+    # changing the quoted root parameter or requiring inline regex flags.
+    folded = (
+        re.sub(r"[a-z]", lambda m: f"[{m[0]}{m[0].upper()}]", pattern)
+        for pattern in patterns
+    )
+    return "".join(
         f'(deny file-read* file-write*\n'
         f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.env($|\\..*)")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.({dir_alternation})(/|$)")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.config/(gh|gcloud)(/|$)")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?Library/Keychains(/|$)")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/.*\\.({ext_alternation})$")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?{SSH_KEY_NAME_POSIX_ERE}$")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.git/config$")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.git/credentials$")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.git(/|$)")))\n'
-        f'(deny file-read* file-write*\n'
-        f'    (regex (string-append "^" (regex-quote (param "{root_param}"))\n'
-        f'        #"/(.*/)?\\.({config_alternation})$")))\n'
+        f'        #"{pattern}")))\n'
+        for pattern in folded
     )
 
 

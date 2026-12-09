@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
-from common.config import DATA_DIR
+from common import config
 from engine.execution.hooks import StopHook
 
 # 成本记录含会话 ID 与 token 统计，必须私有（0600）且不被 umask 影响。
@@ -113,7 +113,7 @@ class CostTrackerHook(StopHook):
 
     async def _save_cost_record(self, record: dict[str, Any]) -> None:
         """保存成本记录到 JSONL 文件"""
-        metrics_dir = DATA_DIR / "metrics"
+        metrics_dir = config.PATHS.data_dir / "metrics"
         metrics_dir.mkdir(parents=True, exist_ok=True)
 
         cost_file = metrics_dir / "costs.jsonl"

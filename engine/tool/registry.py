@@ -735,26 +735,19 @@ class ToolRegistry:
                     return self._finalize_result(result, tool_name)
 
         ledger = self._execution_ledger if defn.side_effect != "none" else None
-        idempotency_key = call.idempotency_key or (
-            ledger.idempotency_key_for(
-                call_id=call.id,
-                tool_name=tool_name,
-                arguments=call.arguments,
-            )
-            if ledger is not None
-            else call.id
-        )
         claimed = False
         if ledger is not None:
             decision = ledger.begin(
                 call_id=call.id,
                 tool_name=tool_name,
-                idempotency_key=idempotency_key,
+                idempotency_key=call.idempotency_key,
+                arguments=call.arguments,
                 idempotent=defn.idempotent,
             )
             if decision.result is not None:
                 return decision.result
             claimed = decision.claimed
+            idempotency_key = decision.idempotency_key
 
         # When the session is tainted and calling web_fetch/web_crawl on an
         # allowlisted host, pass the allowed host patterns so 3xx redirects are

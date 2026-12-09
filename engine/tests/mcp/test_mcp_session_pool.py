@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from engine.mcp.client import MCPConnectError, MCPTool
 from engine.mcp.session_pool import MCPClientSessionPool
 
@@ -13,6 +15,15 @@ class FakeClient:
 
     async def close(self) -> None:
         self.closed = True
+
+
+def test_pool_rejects_duplicate_destinations_before_connect():
+    async def unexpected(config):
+        pytest.fail("connection started before checking destinations")
+
+    pool = MCPClientSessionPool(connect_server=unexpected)
+    with pytest.raises(ValueError, match="duplicate MCP destination"):
+        asyncio.run(pool.acquire("session", [{"name": "docs"}, {"alias": "Docs."}]))
 
 
 def test_session_pool_reuses_discovered_tools_and_closes_on_release() -> None:

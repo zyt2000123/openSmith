@@ -10,46 +10,48 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["common"]
+include-package-data = false
 
 [tool.setuptools.package-dir]
 common = "."
 
 [tool.setuptools.data-files]
-"agent_smith_common/builtin_skills/edit-article" = ["../agents/skills/edit-article/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-understanding" = ["../agents/skills/coding-understanding/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-understanding/references" = ["../agents/skills/coding-understanding/references/evals.md"]
-"agent_smith_common/builtin_skills/coding-planning" = ["../agents/skills/coding-planning/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-planning/references" = ["../agents/skills/coding-planning/references/evals.md"]
-"agent_smith_common/builtin_skills/coding-architecture" = ["../agents/skills/coding-architecture/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-architecture/references" = ["../agents/skills/coding-architecture/references/evals.md"]
-"agent_smith_common/builtin_skills/coding-implementation" = ["../agents/skills/coding-implementation/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-implementation/references" = ["../agents/skills/coding-implementation/references/evals.md"]
-"agent_smith_common/builtin_skills/coding-validation" = ["../agents/skills/coding-validation/SKILL.md"]
-"agent_smith_common/builtin_skills/coding-validation/references" = ["../agents/skills/coding-validation/references/evals.md"]
-"agent_smith_common/builtin_skills/grill-me" = ["../agents/skills/grill-me/SKILL.md"]
-"agent_smith_common/builtin_skills/grill-me/agents" = ["../agents/skills/grill-me/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/grilling" = ["../agents/skills/grilling/SKILL.md"]
-"agent_smith_common/builtin_skills/grilling/agents" = ["../agents/skills/grilling/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/research" = ["../agents/skills/research/SKILL.md"]
-"agent_smith_common/builtin_skills/research/agents" = ["../agents/skills/research/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/ecc-plan" = ["../agents/skills/ecc-plan/SKILL.md"]
-"agent_smith_common/builtin_skills/diagnosing-bugs" = ["../agents/skills/diagnosing-bugs/SKILL.md"]
-"agent_smith_common/builtin_skills/diagnosing-bugs/agents" = ["../agents/skills/diagnosing-bugs/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/diagnosing-bugs/scripts" = ["../agents/skills/diagnosing-bugs/scripts/hitl-loop.template.sh"]
-"agent_smith_common/builtin_skills/tdd-workflow" = ["../agents/skills/tdd-workflow/SKILL.md"]
-"agent_smith_common/builtin_skills/tdd-workflow/agents" = ["../agents/skills/tdd-workflow/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/verification-loop" = ["../agents/skills/verification-loop/SKILL.md"]
-"agent_smith_common/builtin_skills/verification-loop/agents" = ["../agents/skills/verification-loop/agents/openai.yaml"]
-"agent_smith_common/builtin_skills/code-review" = ["../agents/skills/code-review/SKILL.md"]
-"agent_smith_common/builtin_skills/code-review/agents" = ["../agents/skills/code-review/agents/openai.yaml"]
+# builtin_skills links to agents/skills in the checkout and is materialized in the sdist.
+"agent_smith_common/builtin_skills/edit-article" = ["builtin_skills/edit-article/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-understanding" = ["builtin_skills/coding-understanding/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-understanding/references" = ["builtin_skills/coding-understanding/references/evals.md"]
+"agent_smith_common/builtin_skills/coding-planning" = ["builtin_skills/coding-planning/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-planning/references" = ["builtin_skills/coding-planning/references/evals.md"]
+"agent_smith_common/builtin_skills/coding-architecture" = ["builtin_skills/coding-architecture/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-architecture/references" = ["builtin_skills/coding-architecture/references/evals.md"]
+"agent_smith_common/builtin_skills/coding-implementation" = ["builtin_skills/coding-implementation/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-implementation/references" = ["builtin_skills/coding-implementation/references/evals.md"]
+"agent_smith_common/builtin_skills/coding-validation" = ["builtin_skills/coding-validation/SKILL.md"]
+"agent_smith_common/builtin_skills/coding-validation/references" = ["builtin_skills/coding-validation/references/evals.md"]
+"agent_smith_common/builtin_skills/grill-me" = ["builtin_skills/grill-me/SKILL.md"]
+"agent_smith_common/builtin_skills/grill-me/agents" = ["builtin_skills/grill-me/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/grilling" = ["builtin_skills/grilling/SKILL.md"]
+"agent_smith_common/builtin_skills/grilling/agents" = ["builtin_skills/grilling/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/research" = ["builtin_skills/research/SKILL.md"]
+"agent_smith_common/builtin_skills/research/agents" = ["builtin_skills/research/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/ecc-plan" = ["builtin_skills/ecc-plan/SKILL.md"]
+"agent_smith_common/builtin_skills/diagnosing-bugs" = ["builtin_skills/diagnosing-bugs/SKILL.md"]
+"agent_smith_common/builtin_skills/diagnosing-bugs/agents" = ["builtin_skills/diagnosing-bugs/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/diagnosing-bugs/scripts" = ["builtin_skills/diagnosing-bugs/scripts/hitl-loop.template.sh"]
+"agent_smith_common/builtin_skills/tdd-workflow" = ["builtin_skills/tdd-workflow/SKILL.md"]
+"agent_smith_common/builtin_skills/tdd-workflow/agents" = ["builtin_skills/tdd-workflow/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/verification-loop" = ["builtin_skills/verification-loop/SKILL.md"]
+"agent_smith_common/builtin_skills/verification-loop/agents" = ["builtin_skills/verification-loop/agents/openai.yaml"]
+"agent_smith_common/builtin_skills/code-review" = ["builtin_skills/code-review/SKILL.md"]
+"agent_smith_common/builtin_skills/code-review/agents" = ["builtin_skills/code-review/agents/openai.yaml"]
 "agent_smith_common/builtin_skills/teach" = [
-    "../agents/skills/teach/SKILL.md",
-    "../agents/skills/teach/GLOSSARY-FORMAT.md",
-    "../agents/skills/teach/LEARNING-RECORD-FORMAT.md",
-    "../agents/skills/teach/MISSION-FORMAT.md",
-    "../agents/skills/teach/RESOURCES-FORMAT.md",
+    "builtin_skills/teach/SKILL.md",
+    "builtin_skills/teach/GLOSSARY-FORMAT.md",
+    "builtin_skills/teach/LEARNING-RECORD-FORMAT.md",
+    "builtin_skills/teach/MISSION-FORMAT.md",
+    "builtin_skills/teach/RESOURCES-FORMAT.md",
 ]
 "agent_smith_common/builtin_skills/writing-great-skills" = [
-    "../agents/skills/writing-great-skills/SKILL.md",
-    "../agents/skills/writing-great-skills/GLOSSARY.md",
+    "builtin_skills/writing-great-skills/SKILL.md",
+    "builtin_skills/writing-great-skills/GLOSSARY.md",
 ]

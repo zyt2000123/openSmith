@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 from common.paths import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE
 from engine.tool.interface import ToolResult
@@ -40,6 +42,7 @@ def _ledger_redacted_content(content: str, *, limit: int = 4096) -> str:
 @dataclass(frozen=True)
 class ToolLedgerDecision:
     claimed: bool
+    idempotency_key: str
     result: ToolResult | None = None
 
 
@@ -60,6 +63,7 @@ class ToolExecutionLedger:
     ) -> None:
         self.run_id = run_id
         self.replay_existing = replay_existing
+        self._claim_lock = Lock()
         self._call_keys: dict[str, str] = {}
         self._semantic_occurrences: dict[str, int] = {}
         self.path = Path(profile_dir) / "runs" / "tool_executions.sqlite"
@@ -111,51 +115,32 @@ class ToolExecutionLedger:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def idempotency_key_for(
+    def _next_key(
         self,
-        *,
+        connection: sqlite3.Connection,
         call_id: str,
-        tool_name: str,
-        arguments: dict,
+        semantic: str,
     ) -> str:
-        """Return a stable key for one logical side effect.
+        prefix = f"semantic:{semantic}:"
+        if self.replay_existing:
+            return prefix + str(self._semantic_occurrences.get(semantic, 0) + 1)
 
-        Provider call IDs are recreated after a resumed model invocation.  The
-        occurrence index preserves intentionally repeated equivalent calls
-        while letting a resumed run replay the matching earlier operation.
-        """
-        existing = self._call_keys.get(call_id)
-        if existing is not None:
-            return existing
-
-        semantic = self._semantic_key(tool_name, arguments)
-        prior = self._semantic_occurrences.get(semantic, 0)
-        if not self.replay_existing:
-            prior = max(prior, self._persisted_occurrences(semantic))
-        occurrence = prior + 1
-        self._semantic_occurrences[semantic] = occurrence
-        key = f"semantic:{semantic}:{occurrence}"
-        self._call_keys[call_id] = key
-        return key
-
-    def _persisted_occurrences(self, semantic: str) -> int:
-        connection = self._connect()
-        try:
-            row = connection.execute(
-                "SELECT COUNT(*) FROM tool_executions "
-                "WHERE run_id=? AND idempotency_key LIKE ?",
-                (self.run_id, f"semantic:{semantic}:%"),
-            ).fetchone()
-            return int(row[0]) if row else 0
-        finally:
-            connection.close()
+        # BEGIN IMMEDIATE covers this lookup, allocation and the running claim.
+        existing, highest = connection.execute(
+            "SELECT MAX(CASE WHEN call_id=? THEN idempotency_key END), "
+            "MAX(CAST(substr(idempotency_key, ?) AS INTEGER)) FROM tool_executions "
+            "WHERE run_id=? AND idempotency_key LIKE ?",
+            (call_id, len(prefix) + 1, self.run_id, prefix + "%"),
+        ).fetchone()
+        return existing or prefix + str((highest or 0) + 1)
 
     def begin(
         self,
         *,
         call_id: str,
         tool_name: str,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
+        arguments: dict | None = None,
         idempotent: bool = False,
     ) -> ToolLedgerDecision:
         """Claim one logical side effect, or replay/refuse a prior attempt.
@@ -166,30 +151,33 @@ class ToolExecutionLedger:
         replayed from its recorded result rather than executed again.
         """
         now = self._now()
-        connection = self._connect()
-        try:
+        # Publish local call mappings and replay cursors only after commit.
+        with self._claim_lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            semantic = None
+            if not idempotency_key:
+                idempotency_key = self._call_keys.get(call_id)
+                if idempotency_key is None:
+                    semantic = self._semantic_key(tool_name, arguments or {})
+                    idempotency_key = self._next_key(connection, call_id, semantic)
             row = connection.execute(
                 "SELECT status, content, is_error, error_kind, side_effect_status, call_id "
                 "FROM tool_executions WHERE run_id=? AND idempotency_key=?",
                 (self.run_id, idempotency_key),
             ).fetchone()
-            if row is None:
+            claimed = row is None
+            if claimed:
                 connection.execute(
                     "INSERT INTO tool_executions "
                     "(run_id, idempotency_key, tool_name, call_id, status, "
                     "created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
                     (self.run_id, idempotency_key, tool_name, call_id, "running", now, now),
                 )
-                connection.commit()
-                return ToolLedgerDecision(claimed=True)
-
-            status, content, is_error, error_kind, side_effect_status, owner_call_id = row
-            if status == "uncertain" and idempotent:
+            elif row[0] == "uncertain" and idempotent:
                 # Only a settled uncertain attempt may be reclaimed.  A
                 # ``running`` row still has an owner, even for an idempotent
                 # tool, and stealing it would let two executions overlap.
-                reclaimed = connection.execute(
+                claimed = connection.execute(
                     "UPDATE tool_executions SET status=?, call_id=?, content='', "
                     "is_error=0, error_kind=NULL, side_effect_status='unknown', updated_at=? "
                     "WHERE run_id=? AND idempotency_key=? AND status='uncertain' AND call_id=?",
@@ -199,17 +187,21 @@ class ToolExecutionLedger:
                         now,
                         self.run_id,
                         idempotency_key,
-                        owner_call_id,
+                        row[5],
                     ),
-                ).rowcount
-                connection.commit()
-                if reclaimed:
-                    return ToolLedgerDecision(claimed=True)
-            else:
-                connection.commit()
+                ).rowcount == 1
+            connection.commit()
+            if semantic is not None:
+                self._call_keys[call_id] = idempotency_key
+                if self.replay_existing:
+                    self._semantic_occurrences[semantic] = self._semantic_occurrences.get(semantic, 0) + 1
+            if claimed:
+                return ToolLedgerDecision(claimed=True, idempotency_key=idempotency_key)
+            status, content, is_error, error_kind, _, _ = row
             if status == "completed":
                 return ToolLedgerDecision(
                     claimed=False,
+                    idempotency_key=idempotency_key,
                     result=ToolResult(
                         call_id=call_id,
                         content=str(content),
@@ -221,6 +213,7 @@ class ToolExecutionLedger:
                 )
             return ToolLedgerDecision(
                 claimed=False,
+                idempotency_key=idempotency_key,
                 result=ToolResult(
                     call_id=call_id,
                     content=(
@@ -234,11 +227,6 @@ class ToolExecutionLedger:
                     metadata={"ledger_status": status, "previous_error_kind": error_kind},
                 ),
             )
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def finish(
         self,
