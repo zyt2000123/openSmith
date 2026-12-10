@@ -82,6 +82,7 @@ def bundled_skills_dir(self) -> Path:
 ```
 
 wheel 安装后技能在 `sysconfig` 的 data 目录（由 `common/pyproject.toml` 的 `[tool.setuptools.data-files]` 放置）；开发时回落到源码树。
+技能只在 `agents/skills/` 维护。清单通过包内符号链接 `common/builtin_skills` 引用它们，`uv build common` 会把声明的文件写入 sdist，因此从解压后的 sdist 构建 wheel 时也能读取完整内容。
 
 **同一个属性在两种部署形态下指向不同位置**，调用方无感知。
 

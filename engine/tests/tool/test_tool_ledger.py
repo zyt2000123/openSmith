@@ -1,10 +1,44 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
 
 from engine.tool.ledger import ToolExecutionLedger
 from engine.tool.interface import ToolCall, ToolResult
 from engine.tool.registry import ToolRegistry
+
+
+@pytest.mark.parametrize("second_id,expected_calls", [("second", 2), ("first", 1)])
+def test_concurrent_registries_claim_logical_calls(tmp_path, second_id, expected_calls):
+    ready = Barrier(2)
+    calls = []
+
+    class SynchronizedLedger(ToolExecutionLedger):
+        def begin(self, **kwargs):
+            ready.wait(timeout=5)
+            return super().begin(**kwargs)
+
+    async def writer():
+        calls.append("write")
+        return "ok"
+
+    def execute(call_id):
+        registry = ToolRegistry()
+        registry.register("writer", "", {}, writer, side_effect="write")
+        registry.bind_execution_ledger(SynchronizedLedger(tmp_path, "run-1"))
+        return asyncio.run(registry.execute(ToolCall(id=call_id, name="writer")))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(execute, ["first", second_id]))
+
+    assert len(calls) == expected_calls
+    assert sum(not r.is_error and not r.metadata.get("replayed") for r in results) == expected_calls
+    for result in results:
+        if result.is_error:
+            assert result.error_kind == "side_effect_uncertain"
 
 
 def test_side_effect_tool_replays_completed_call_without_reexecution(tmp_path):

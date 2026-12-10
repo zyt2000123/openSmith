@@ -557,9 +557,9 @@ def resume_stream_with_runtime(
     """Resume a recoverable run using its persisted state and tool ledger.
 
     The caller must provide the same session history in ``request.history``.
-    Completed side-effecting calls are replayed by the run's ledger; calls
-    whose prior side effect is uncertain remain blocked until an operator
-    resolves them.
+    Completed side-effecting calls replay their recorded results. Running
+    claims stay blocked. Only declared-idempotent tools can retry a settled
+    uncertain attempt.
     """
     try:
         state_store = RunStateStore(runtime.profile_dir)

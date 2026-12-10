@@ -139,25 +139,22 @@ def _redact_command(command: list[str]) -> str:
 
 
 def _redact_url(url: str) -> str:
-    """Strip query/fragment and embedded credentials from a URL for logging.
-
-    URL query parameters and basic-auth userinfo routinely carry tokens; the
-    transport label and log summaries must never reproduce them.
-    """
+    """Return only the origin for transport labels and public metadata."""
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return "<invalid-url>"
-    netloc = parsed.netloc
-    if parsed.username or parsed.password:
-        host = parsed.hostname or ""
-        try:
-            netloc = f"{host}:{parsed.port}" if parsed.port else host
-        except ValueError:
-            # Malformed port in the netloc: keep the host only, never the
-            # credentials, and never fail the redaction path on user input.
-            netloc = host
-    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    host = parsed.hostname
+    if not parsed.scheme or not host:
+        return "<invalid-url>"
+    netloc = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, "", "", ""))
 
 
 # Locale/terminal keys safe to forward to an MCP stdio server.  Everything else
@@ -494,7 +491,7 @@ class StreamableHTTPMCPTransport:
                     # 404 forever, and raise a typed error the pool can evict on.
                     self._session_id = None
                     raise MCPSessionExpiredError("MCP HTTP session expired")
-                response.raise_for_status()
+                self._check_status(response.status_code)
                 self._capture_session(response.headers)
 
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip()
@@ -547,10 +544,13 @@ class StreamableHTTPMCPTransport:
                 include_protocol=True,
             ),
         ) as response:
-            if response.status_code not in (200, 202, 204):
-                response.raise_for_status()
+            self._check_status(response.status_code)
             self._capture_session(response.headers)
             await _read_bounded_response(response)
+
+    def _check_status(self, status: int) -> None:
+        if not 200 <= status < 300:
+            raise RuntimeError(f"MCP HTTP {status} from {self.label}")
 
     async def close(self) -> None:
         if self._client is None:

@@ -33,10 +33,12 @@ graph LR
 | `host.py` | 363 | 唯一拥有子进程生命周期的执行器：独立进程组、timeout/cancel 整组终止、头尾保留的 10 KiB 输出上限、经 `use_output_delta_callback` 实时推送 stdout/stderr 分片 | `ExecutionEnvironment`、`LocalExecutionEnvironment`、`CommandResult` |
 | `macos_seatbelt.py` | 474 | macOS `/usr/bin/sandbox-exec` deny-by-default SBPL 轮廓生成，复用 `common.sensitive_rules.build_sbpl_sensitive_deny_clauses()`，支持按调用网络门控 | `MacOSSeatbeltEnvironment` |
 | `linux_bwrap.py` | 967 | Linux `bwrap` 7 阶段挂载顺序、`$HOME` tmpfs 屏蔽、mode-0000 哨兵黑洞化敏感文件、`--unshare-net` 环回网络与 Ubuntu 24.04+ AppArmor userns 检测 | `LinuxBwrapEnvironment`、`detect_bwrap_availability()` |
-| `preflight.py` | 227 | 多根目录硬链接 inode 预检与目录指纹缓存，拦截通过硬链接逃逸或指向受保护文件的绕过 | `HardlinkPreflightCache` |
+| `preflight.py` | — | 每次执行前重新扫描可写根目录的 inode 与硬链接数。目录指纹不能证明文件链接数未变，仅用于 bwrap 的敏感路径列表缓存 | `check_hardlinks` |
 | `doctor.py` | 1114 | 离线/在线诊断引擎，驱动 `smith doctor` CLI 与 `/api/agent/doctor`、`/api/agent/doctor/probe`（8 项活体探测） | `run_doctor()`、`run_doctor_async()` |
 
 ## 核心设计
+
+硬链接预检按父目录的设备号、inode 和条目名计数。嵌套根目录或同一目录的不同路径重复看到一个条目时只计一次，同一文件的不同条目名分别计数。每个路径视图仍检查受保护路径。只要在工作区看到该 inode，就要求所有链接均可核对；仅在缓存中看到的 inode 才可与其他项目共享链接。每次扫描最多访问 100 万个目录和条目（合计，含重复访问），超过上限或无法读取目录元数据时拒绝执行。
 
 ### 1. 默认 Fail-Closed 与仅读用户级配置
 

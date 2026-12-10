@@ -1,4 +1,4 @@
-"""Cross-platform multi-root hardlink preflight with directory-fingerprint cache.
+"""Cross-platform multi-root hardlink preflight.
 
 Path-based sandbox profiles (Seatbelt SBPL regexes and bwrap bind mounts)
 cannot distinguish a hardlink alias from an ordinary file.  Before invoking a
@@ -17,9 +17,35 @@ import hashlib
 import os
 import stat
 from collections.abc import Iterable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .policy import is_hardlink_protected_path
+
+
+_MAX_SCAN_VISITS = 1_000_000
+_INSPECTION_ERROR = "sandbox protected-path preflight could not inspect workspace"
+
+
+@dataclass
+class _InodeLinks:
+    declared: int
+    sample: Path
+    entries: set[tuple[int, int, str]] = field(default_factory=set)
+    workspace: bool = False
+
+
+@contextmanager
+def _scan_directory(path: Path):
+    # Obtain identity and entries from the same opened directory.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parent = os.fstat(fd)
+        with os.scandir(fd) as entries:
+            yield (parent.st_dev, parent.st_ino), entries
+    finally:
+        os.close(fd)
 
 
 def _is_under_non_delegable(path: Path, non_delegable: tuple[Path, ...]) -> bool:
@@ -38,8 +64,8 @@ def _is_under_non_delegable(path: Path, non_delegable: tuple[Path, ...]) -> bool
 def compute_roots_fingerprint(roots: tuple[Path, ...]) -> str | None:
     """Cheap digest of directory layouts across ``roots``.
 
-    Returns ``None`` when any directory cannot be inspected, forcing the full
-    preflight walk to run (fail closed).
+    Returns ``None`` when any directory cannot be inspected, so callers
+    recompute the path list. This digest does not cover file metadata.
     """
     digest = hashlib.sha256()
     for base in roots:
@@ -84,8 +110,7 @@ def check_hardlinks(
     and non-delegable write roots without false-positiving on cross-repo cache
     links.
     """
-    # Keyed by (st_dev, st_ino) -> (list of (root, relative_path, is_cache), declared st_nlink)
-    seen: dict[tuple[int, int], tuple[list[tuple[Path, Path, bool]], int]] = {}
+    seen: dict[tuple[int, int], _InodeLinks] = {}
     unique_workspace_roots: list[Path] = []
     for root in roots:
         if root not in unique_workspace_roots:
@@ -101,95 +126,78 @@ def check_hardlinks(
             st = os.lstat(secret_path)
             if stat.S_ISREG(st.st_mode):
                 protected_identities.add((st.st_dev, st.st_ino))
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError:
+            return _INSPECTION_ERROR
 
     scan_plan = [
         *((root, False) for root in unique_workspace_roots),
         *((root, True) for root in unique_cache_roots),
     ]
     total_roots = len(scan_plan)
+    visits = 0
 
     for base, is_cache in scan_plan:
         pending = [base]
         while pending:
             current = pending.pop()
             try:
-                with os.scandir(current) as entries:
+                visits += 1
+                if visits > _MAX_SCAN_VISITS:
+                    return _INSPECTION_ERROR
+                with _scan_directory(current) as (parent, entries):
                     for entry in entries:
-                        try:
-                            metadata = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            return (
-                                "sandbox protected-path preflight could not inspect workspace"
-                            )
+                        visits += 1
+                        if visits > _MAX_SCAN_VISITS:
+                            return _INSPECTION_ERROR
+                        metadata = entry.stat(follow_symlinks=False)
                         mode = metadata.st_mode
                         if stat.S_ISLNK(mode):
                             continue
                         if stat.S_ISDIR(mode):
-                            pending.append(Path(entry.path))
+                            pending.append(current / entry.name)
                             continue
                         if not stat.S_ISREG(mode) or metadata.st_nlink <= 1:
                             continue
-                        full_path = Path(entry.path)
-                        try:
-                            relative = full_path.relative_to(base)
-                        except ValueError:
-                            return (
-                                "sandbox protected-path preflight could not inspect workspace"
-                            )
+                        full_path = current / entry.name
+                        relative = full_path.relative_to(base)
                         key = (metadata.st_dev, metadata.st_ino)
-                        entries_for_inode, _ = seen.setdefault(
-                            key, ([], metadata.st_nlink)
-                        )
-                        entries_for_inode.append((base, relative, is_cache))
+                        sample = relative if total_roots == 1 else full_path
+                        if key in protected_identities:
+                            return (
+                                "sandbox refuses files with hard links to a protected path "
+                                f"(runtime secret): {sample}"
+                            )
+                        if is_hardlink_protected_path(relative) or _is_under_non_delegable(
+                            full_path, non_delegable_write_paths
+                        ):
+                            return f"sandbox refuses files with hard links to a protected path ({relative}): {sample}"
+                        links = seen.get(key)
+                        if links is None:
+                            links = seen[key] = _InodeLinks(metadata.st_nlink, sample)
+                        links.entries.add((*parent, entry.name))
+                        links.workspace |= not is_cache
+                        if links.declared != metadata.st_nlink or len(links.entries) > links.declared:
+                            return _INSPECTION_ERROR
             except OSError:
-                return "sandbox protected-path preflight could not inspect workspace"
+                return _INSPECTION_ERROR
 
-    for key, (items, link_count) in seen.items():
-        aliases = ", ".join(
-            sorted(
-                str(rel) if total_roots == 1 else str(root / rel)
-                for root, rel, _ in items
-            )
-        )
-        if key in protected_identities:
-            return (
-                "sandbox refuses files with hard links to a protected path "
-                f"(runtime secret): {aliases}"
-            )
-        protected = next(
-            (
-                rel
-                for root, rel, _ in items
-                if is_hardlink_protected_path(rel)
-                or _is_under_non_delegable(root / rel, non_delegable_write_paths)
-            ),
-            None,
-        )
-        if protected is not None:
-            return (
-                "sandbox refuses files with hard links to a protected path "
-                f"({protected}): {aliases}"
-            )
-        is_cache_only = all(is_cache for _, _, is_cache in items)
-        if link_count > len(items) and not is_cache_only:
+    for links in seen.values():
+        if links.workspace and links.declared > len(links.entries):
             return (
                 "sandbox refuses files with hard links reaching outside the "
-                f"workspace: {aliases} (copy the file, or re-create it "
+                f"workspace: {links.sample} (copy the file, or re-create it "
                 "without hard links, to run shell here)"
             )
     return None
 
 
 class HardlinkPreflightCache:
-    """Caches hardlink preflight outcomes keyed by multi-root directory fingerprint."""
-
-    def __init__(self) -> None:
-        self._cache: tuple[str, tuple[Path, ...], tuple[Path, ...], str | None] | None = None
+    """Compatibility wrapper. Directory metadata cannot attest file link counts."""
 
     def clear(self) -> None:
-        self._cache = None
+        """No retained result to clear."""
 
     def check(
         self,
@@ -198,26 +206,9 @@ class HardlinkPreflightCache:
         *,
         walk_fn=None,
     ) -> str | None:
-        root_tuple = tuple(roots)
-        nd_tuple = tuple(non_delegable_write_paths)
-        fingerprint = compute_roots_fingerprint(root_tuple)
-        cached = self._cache
-        if (
-            cached is not None
-            and fingerprint is not None
-            and cached[0] == fingerprint
-            and cached[1] == root_tuple
-            and cached[2] == nd_tuple
-        ):
-            return cached[3]
-        error = (
-            walk_fn()
-            if walk_fn is not None
-            else check_hardlinks(root_tuple, nd_tuple)
-        )
-        if fingerprint is not None:
-            self._cache = (fingerprint, root_tuple, nd_tuple, error)
-        return error
+        if walk_fn is not None:
+            return walk_fn()
+        return check_hardlinks(tuple(roots), tuple(non_delegable_write_paths))
 
 
 __all__ = (

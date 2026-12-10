@@ -4,12 +4,11 @@ import asyncio
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from common import config as common_config
 from common.yaml_utils import YamlConfigError, load_yaml
 from engine.mcp.client import MCPClient
-from engine.mcp.config import mcp_server_log_summary, mcp_transport_from_config
+from engine.mcp.config import mcp_server_log_summary, mcp_transport_from_config, validate_mcp_destinations
 
 from ..schemas.mcp import McpServerOut, McpToolSummaryOut
 
@@ -64,6 +63,11 @@ class McpService:
         if not isinstance(configured, list):
             return [McpServerOut(name="config", type="unknown", status="error", error="mcp_servers must be a list")]
 
+        try:
+            validate_mcp_destinations(configured)
+        except ValueError as exc:
+            return [McpServerOut(name="config", type="unknown", status="error", error=str(exc))]
+
         result: list[McpServerOut | None] = [None] * len(configured)
         inspections: list[tuple[int, dict[str, Any]]] = []
         for index, raw in enumerate(configured):
@@ -91,28 +95,24 @@ class McpService:
         return [server for server in result if server is not None]
 
     async def _inspect_server(self, config: dict[str, Any], index: int) -> McpServerOut:
-        summary = mcp_server_log_summary(config)
         name_value = config.get("name") or config.get("alias") or f"server-{index + 1}"
         name = str(name_value)
         transport_type = str(config.get("type") or ("streamable_http" if config.get("url") else "stdio"))
-        raw_url = summary.get("url") if isinstance(summary.get("url"), str) else None
-        safe_url = None
-        if raw_url:
-            parsed_url = urlsplit(raw_url)
-            safe_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", ""))
-        raw_command = summary.get("command") if isinstance(summary.get("command"), list) else []
-        safe_command = [str(raw_command[0])] if raw_command else []
-        common = {
-            "name": name,
-            "type": transport_type,
-            "url": safe_url,
-            "command": safe_command,
-        }
+        common: dict[str, Any] = {"name": name, "type": transport_type}
         from common.vault import VaultStore, extract_vault_placeholders
 
-        vault_store = VaultStore(_agent_dir().parent / "vault.json")
         try:
+            summary = mcp_server_log_summary(config)
+            raw_url = summary.get("url")
+            if isinstance(raw_url, str) and raw_url:
+                common["url"] = raw_url
+            raw_command = summary.get("command")
+            if isinstance(raw_command, str) and config.get("command"):
+                common["command"] = [raw_command]
+            if transport_type.strip().lower().replace("-", "_") not in {"", "stdio", "http", "streamable_http"}:
+                return McpServerOut(**common, status="error", error="unsupported MCP transport type")
             if extract_vault_placeholders(config):
+                vault_store = VaultStore(_agent_dir().parent / "vault.json")
                 transport = mcp_transport_from_config(config, vault_store=vault_store)
             else:
                 transport = mcp_transport_from_config(config)
@@ -144,15 +144,6 @@ class McpService:
                     for tool in tools
                 ],
             )
-        except TimeoutError:
-            return McpServerOut(
-                **common,
-                status="error",
-                error=f"MCP server {name} connect/list_tools timed out",
-            )
-        except Exception as exc:
-            return McpServerOut(
-                **common,
-                status="error",
-                error=_safe_error_text(str(exc), vault_store=vault_store),
-            )
+        except Exception:
+            # Transport exceptions can contain arbitrary peer or process output.
+            return McpServerOut(**common, status="error", error="MCP discovery failed")

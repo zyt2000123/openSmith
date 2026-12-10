@@ -6,11 +6,13 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from engine.mcp import client as mcp_client
+from engine.mcp.session_pool import MCPClientSessionPool
 from engine.tool.interface import ToolCall
 from engine.mcp.config import (
     register_configured_mcp_tools,
@@ -29,6 +31,21 @@ from engine.mcp.client import (
 )
 from engine.tool.registry import ToolRegistry
 from engine.safety.tool_guard import ToolGuard
+
+
+@pytest.mark.parametrize("notification", [False, True])
+@pytest.mark.asyncio
+async def test_http_status_error_reports_only_status_and_origin(notification):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503))
+    ) as client:
+        transport = StreamableHTTPMCPTransport("https://example.test/fixture?view=sample", http_client=client)
+        with pytest.raises(RuntimeError) as caught:
+            if notification:
+                await transport.send_notification("notifications/initialized", {})
+            else:
+                await transport.send_request("tools/list", {})
+        assert str(caught.value) == "MCP HTTP 503 from https://example.test"
 
 
 SERVER = r'''
@@ -132,6 +149,7 @@ def test_configured_mcp_registration_returns_clients_without_runtime_container()
             return [
                 SimpleNamespace(
                     client=client,
+                    config_index=0,
                     prefix="mcp_docs",
                     tools=[],
                 )
@@ -153,6 +171,64 @@ def test_configured_mcp_registration_returns_clients_without_runtime_container()
     result = asyncio.run(run())
     assert result.clients == (client,)
     assert result.registered_tools == 0
+
+
+@pytest.mark.parametrize("servers", [
+    [{"name": "docs"}, {"alias": "DOCS... "}],
+    [{}, {}],
+    [{}, {"name": "MCP."}],
+])
+@pytest.mark.parametrize("pooled", [True, False])
+def test_registration_rejects_duplicate_destinations_before_connect(servers, pooled, monkeypatch):
+    import engine.mcp.config as config
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("registration started before checking destinations")
+
+    monkeypatch.setattr(config, "mcp_transport_from_config", unexpected)
+    pool = SimpleNamespace(acquire=unexpected) if pooled else None
+    with pytest.raises(ValueError, match="duplicate MCP destination"):
+        asyncio.run(register_configured_mcp_tools(
+            {"mcp_servers": servers}, agent_id="smith", session_id="session",
+            tool_registry=ToolRegistry(), session_pool=pool,
+        ))
+
+
+@pytest.mark.parametrize("identity", [{"name": "shared"}, {}])
+@pytest.mark.parametrize("pooled", [True, False])
+def test_configured_registration_uses_discovered_servers_own_policy(monkeypatch, caplog, identity, pooled):
+    configs = [
+        {"name": "unavailable", "command": ["offline"]},
+        {**identity, "command": ["available"], "egress": False,
+         "reads_private_data": True, "accepts_vault_placeholders": True},
+    ]
+    tools = [MCPTool("lookup", "", {})]
+    client = AsyncMock()
+    client.list_tools.return_value = tools
+
+    diagnostic = "discovery failed at https://example.test/private-route"
+
+    async def connect(config):
+        if config["command"] == ["offline"]:
+            raise ValueError(diagnostic)
+        return client, tools
+
+    offline = AsyncMock()
+    offline.connect.side_effect = ValueError(diagnostic)
+    monkeypatch.setattr(mcp_client, "MCPClient", lambda transport: (
+        offline if transport.label == "offline" else client
+    ))
+    pool = MCPClientSessionPool(connect_server=connect) if pooled else None
+    registry = ToolRegistry()
+    result = asyncio.run(register_configured_mcp_tools(
+        {"mcp_servers": configs}, agent_id="smith", session_id="session",
+        tool_registry=registry, session_pool=pool,
+    ))
+    assert result.registered_tools == 1
+    tool = registry.get(f"{_mcp_tool_prefix_from_config(identity)}_lookup")
+    assert tool.egress_target_arg == f"mcp:{identity.get('name', 'mcp')}"
+    assert (tool.reads_private_data, tool.egress, tool.accepts_vault_placeholders) == (True, False, True)
+    assert "private-route" not in caplog.text
 
 
 async def _new_client(tmp: Path) -> MCPClient:
@@ -875,7 +951,7 @@ def test_mcp_server_log_summary_redacts_secret_values():
     assert summary == {
         "type": "streamable_http",
         "name": "github",
-        "url": "https://example.test/mcp",
+        "url": "https://example.test",
         "headers": ["Authorization"],
         "env": ["GITHUB_TOKEN"],
     }
@@ -1022,7 +1098,7 @@ def test_http_transport_label_redacts_query_and_credentials():
         "https://user:pass@mcp.example.test/mcp?token=SECRET&scope=x#fragment"
     )
 
-    assert transport.label == "https://mcp.example.test/mcp"
+    assert transport.label == "https://mcp.example.test"
     assert "SECRET" not in transport.label
     assert "pass" not in transport.label
 
@@ -1037,8 +1113,18 @@ def test_mcp_server_log_summary_redacts_command_args_and_url_query():
     })
 
     assert summary["command"] == "npx"
-    assert summary["url"] == "https://mcp.example.test/mcp"
+    assert summary["url"] == "https://mcp.example.test"
     assert "SECRET" not in repr(summary)
+
+
+@pytest.mark.parametrize(("url", "origin"), [
+    ("https://user:pass@[2001:db8::1]:8443/route", "https://[2001:db8::1]:8443"),
+    ("https://[2001:db8::1]:0/route", "https://[2001:db8::1]:0"),
+    ("https://user@example.test:invalid/route", "https://example.test"),
+    ("relative/route", "<invalid-url>"),
+])
+def test_mcp_origin_metadata(url, origin):
+    assert _mcp_server_log_summary({"url": url})["url"] == origin
 
 
 def test_stdio_transport_raises_when_response_stream_exceeds_budget(monkeypatch):

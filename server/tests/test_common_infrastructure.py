@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import shutil
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 import tomllib
@@ -526,11 +529,11 @@ def test_wheel_data_files_reproduce_every_bundled_skill_file() -> None:
     skills_root = repo_root / "agents" / "skills"
     prefix = "agent_smith_common/builtin_skills/"
     declared = {
-        target: set(files)
+        target: {(repo_root / "common" / file).resolve() for file in files}
         for target, files in pyproject["tool"]["setuptools"]["data-files"].items()
         if target.startswith(prefix)
     }
-    shipped: dict[str, set[str]] = {}
+    shipped: dict[str, set[Path]] = {}
     for skill_dir in skills_root.iterdir():
         if not (skill_dir / "SKILL.md").is_file():
             continue
@@ -539,10 +542,36 @@ def test_wheel_data_files_reproduce_every_bundled_skill_file() -> None:
                 continue
             relative = source_file.relative_to(skills_root)
             target = f"{prefix}{relative.parent.as_posix()}"
-            shipped.setdefault(target, set()).add(f"../agents/skills/{relative.as_posix()}")
+            shipped.setdefault(target, set()).add(source_file)
 
     assert shipped, "no shipped skill was discovered"
     assert declared == shipped
+
+
+def test_sdist_builds_wheel_with_canonical_skill_contents(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    shutil.copytree(
+        root / "common", tmp_path / "common", symlinks=True,
+        ignore=shutil.ignore_patterns("*.egg-info", "build", "dist", ".venv", "__pycache__"),
+    )
+    skills = root / "agents" / "skills"
+    shutil.copytree(skills, tmp_path / "agents" / "skills")
+    # uv's default build produces an sdist, then builds the wheel from it.
+    subprocess.run(["uv", "build", "common", "--out-dir", "dist"], cwd=tmp_path, check=True)
+    expected = {
+        path.relative_to(skills).as_posix(): path.read_bytes()
+        for entry in skills.glob("*/SKILL.md")
+        for path in entry.parent.rglob("*") if path.is_file()
+    }
+    [wheel] = (tmp_path / "dist").glob("*.whl")
+    prefix = ".data/data/agent_smith_common/builtin_skills/"
+    with ZipFile(wheel) as archive:
+        actual = {
+            name.split(prefix, 1)[1]: archive.read(name)
+            for name in archive.namelist() if prefix in name and not name.endswith("/")
+        }
+    assert expected
+    assert actual == expected
 
 
 def test_yaml_requires_a_mapping_and_preserves_private_atomic_file(tmp_path: Path) -> None:

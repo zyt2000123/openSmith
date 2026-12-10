@@ -604,40 +604,61 @@ def test_macos_seatbelt_blocks_creating_hardlink_aliases_during_execution(
     assert target.read_text(encoding="utf-8") == "original\n"
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")
-def test_macos_seatbelt_hardlink_preflight_is_cached_until_workspace_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_hardlink_preflight_refreshes_clean_results(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    environment = MacOSSeatbeltEnvironment(workspace=workspace)
-    calls = {"count": 0}
-    original = MacOSSeatbeltEnvironment._sensitive_hardlink_error
+    from engine.sandbox import preflight
 
-    def counting(self: MacOSSeatbeltEnvironment) -> str | None:
-        calls["count"] += 1
-        return original(self)
+    monkeypatch.setattr(preflight, "compute_roots_fingerprint", lambda roots: "stable")
+    checker = preflight.HardlinkPreflightCache()
+    roots = (Path("/synthetic/workspace"),)
+    outcomes = iter([None, "scan unavailable", None])
+    for expected in (None, "scan unavailable", None):
+        assert checker.check(roots, walk_fn=lambda: next(outcomes)) == expected
 
-    monkeypatch.setattr(
-        MacOSSeatbeltEnvironment, "_sensitive_hardlink_error", counting
-    )
 
-    first = asyncio.run(
-        environment.run_command(argv=["/bin/echo", "one"], cwd=str(workspace))
-    )
-    second = asyncio.run(
-        environment.run_command(argv=["/bin/echo", "two"], cwd=str(workspace))
-    )
-    assert first.exit_code == 0, first.stderr or first.error
-    assert second.exit_code == 0, second.stderr or second.error
-    assert calls["count"] == 1
+@pytest.mark.parametrize(
+    ("workspace", "cache", "names", "budget", "expected"),
+    [
+        (("tree", "tree/sub"), (), ("note",), 20, "outside"),
+        (("tree/sub",), ("mirror",), ("note",), 20, "outside"),
+        ((), ("tree/sub", "mirror"), ("note",), 20, None),
+        (("tree",), ("mirror",), ("note", "other"), 20, None),
+        (("tree",), ("mirror",), ("note", "other"), 3, "could not inspect"),
+    ],
+)
+def test_preflight_physical_entries(monkeypatch, workspace, cache, names, budget, expected):
+    import stat
+    from contextlib import nullcontext
+    from types import SimpleNamespace
 
-    (workspace / "new.txt").write_text("changed\n", encoding="utf-8")
-    third = asyncio.run(
-        environment.run_command(argv=["/bin/echo", "three"], cwd=str(workspace))
-    )
-    assert third.exit_code == 0, third.stderr or third.error
-    assert calls["count"] == 2
+    from engine.sandbox import preflight
+
+    def entry(name, mode, inode):
+        metadata = SimpleNamespace(st_dev=1, st_ino=inode, st_mode=mode, st_nlink=2)
+        return SimpleNamespace(name=name, stat=lambda *, follow_symlinks: metadata)
+
+    shared_directory = ((1, 2), [entry(name, stat.S_IFREG, 3) for name in names])
+    directories = {
+        Path("tree"): ((1, 1), [entry("sub", stat.S_IFDIR, 2)]),
+        Path("tree/sub"): shared_directory,
+        Path("mirror"): shared_directory,
+    }
+    monkeypatch.setattr(preflight, "_scan_directory", lambda path: nullcontext(directories[path]))
+    monkeypatch.setattr(preflight, "_MAX_SCAN_VISITS", budget)
+    result = preflight.check_hardlinks(tuple(map(Path, workspace)), cache_roots=tuple(map(Path, cache)))
+    if expected is None:
+        assert result is None
+    else:
+        assert result and expected in result
+
+
+def test_preflight_non_delegable_comparison_is_case_conservative() -> None:
+    from engine.sandbox.preflight import _is_under_non_delegable
+
+    roots = (Path("/synthetic/Reserved"),)
+    assert _is_under_non_delegable(Path("/synthetic/reserved/note.txt"), roots)
+    assert not _is_under_non_delegable(Path("/synthetic/reserved-extra/note.txt"), roots)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS-only")

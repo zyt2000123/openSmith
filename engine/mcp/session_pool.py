@@ -11,7 +11,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from engine.mcp.client import MCPClient, MCPConnectError, MCPTool
-from engine.mcp.config import mcp_server_log_summary, mcp_tool_prefix_from_config, mcp_transport_from_config
+from engine.mcp.config import (
+    mcp_server_log_summary,
+    mcp_tool_prefix_from_config,
+    mcp_transport_from_config,
+    validate_mcp_destinations,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +28,7 @@ class SessionMCPServer:
     client: MCPClient
     prefix: str
     tools: list[MCPTool]
+    config_index: int
 
 
 @dataclass
@@ -65,6 +71,7 @@ class MCPClientSessionPool:
         configured_servers: list[dict[str, Any]],
     ) -> list[SessionMCPServer]:
         """Return cached servers or replace them when configuration changed."""
+        validate_mcp_destinations(configured_servers)
         fingerprint = _fingerprint(configured_servers)
         stale: list[SessionMCPServer] = []
         async with self._lifecycle_lock:
@@ -146,13 +153,14 @@ class MCPClientSessionPool:
                     task.cancel()
             settled = await asyncio.gather(*tasks, return_exceptions=True)
             connected: list[SessionMCPServer] = []
-            for config, outcome in zip(configured_servers, settled):
+            for index, (config, outcome) in enumerate(zip(configured_servers, settled)):
                 if not isinstance(outcome, BaseException):
                     client, tools = outcome
                     connected.append(SessionMCPServer(
                         client=client,
                         prefix=mcp_tool_prefix_from_config(config),
                         tools=tools,
+                        config_index=index,
                     ))
             await _close_servers(connected)
             raise
@@ -160,7 +168,7 @@ class MCPClientSessionPool:
         servers: list[SessionMCPServer] = []
         failures = 0
         fatal_error: BaseException | None = None
-        for config, outcome in zip(configured_servers, outcomes):
+        for index, (config, outcome) in enumerate(zip(configured_servers, outcomes)):
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 if fatal_error is None:
                     fatal_error = outcome
@@ -170,7 +178,6 @@ class MCPClientSessionPool:
                 logger.error(
                     "failed to connect session MCP server: %r",
                     mcp_server_log_summary(config),
-                    exc_info=outcome,
                 )
                 continue
             client, tools = outcome
@@ -178,6 +185,7 @@ class MCPClientSessionPool:
                 client=client,
                 prefix=mcp_tool_prefix_from_config(config),
                 tools=tools,
+                config_index=index,
             ))
         if fatal_error is not None:
             await _close_servers(servers)

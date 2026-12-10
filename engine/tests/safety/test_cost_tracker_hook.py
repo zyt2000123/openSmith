@@ -53,9 +53,8 @@ def test_unknown_model_is_not_guessed() -> None:
     assert hook._calculate_cost("unknown", 1_000_000, 1_000_000) is None
 
 
-def test_record_is_written_with_private_permissions(tmp_path, monkeypatch) -> None:
+def test_record_is_written_with_private_permissions(isolate_runtime_data_dir) -> None:
     module = _load_cost_tracker()
-    monkeypatch.setattr(module, "DATA_DIR", tmp_path)
     hook = module.CostTrackerHook()
 
     asyncio.run(
@@ -71,7 +70,7 @@ def test_record_is_written_with_private_permissions(tmp_path, monkeypatch) -> No
         )
     )
 
-    cost_file = tmp_path / "metrics" / "costs.jsonl"
+    cost_file = isolate_runtime_data_dir / "metrics" / "costs.jsonl"
     assert cost_file.is_file(), "no cost record was written"
     record = json.loads(cost_file.read_text().splitlines()[0])
     assert record["session_id"] == "sess-1"
@@ -80,10 +79,9 @@ def test_record_is_written_with_private_permissions(tmp_path, monkeypatch) -> No
     assert cost_file.stat().st_mode & 0o777 == 0o600
 
 
-def test_unknown_model_record_carries_no_invented_cost(tmp_path, monkeypatch) -> None:
+def test_unknown_model_record_carries_no_invented_cost(isolate_runtime_data_dir) -> None:
     """A null cost is honest; round(None) would have crashed the hook."""
     module = _load_cost_tracker()
-    monkeypatch.setattr(module, "DATA_DIR", tmp_path)
     hook = module.CostTrackerHook()
 
     asyncio.run(
@@ -93,6 +91,6 @@ def test_unknown_model_record_carries_no_invented_cost(tmp_path, monkeypatch) ->
         )
     )
 
-    record = json.loads((tmp_path / "metrics" / "costs.jsonl").read_text().splitlines()[0])
+    record = json.loads((isolate_runtime_data_dir / "metrics" / "costs.jsonl").read_text().splitlines()[0])
     assert record["estimated_cost_usd"] is None
     assert record["total_tokens"] == 15
