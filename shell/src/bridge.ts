@@ -157,7 +157,7 @@ function createProvisionalBatcher(emit: (provisionId: string, text: string) => v
 
 type TextBatcher = ReturnType<typeof createTextBatcher>;
 type ProvisionalBatcher = ReturnType<typeof createProvisionalBatcher>;
-type TerminalOutcome = { status: StreamTerminalStatus; reason?: string };
+type TerminalOutcome = { status: StreamTerminalStatus; reason?: string; replyReplaced?: boolean };
 
 export function terminalStatusMessage(status: StreamTerminalStatus, reason?: string): string {
   if (status === "incomplete" && reason === "awaiting_user_input") {
@@ -962,6 +962,7 @@ export class NodeBridge {
       return false;
     }
 
+    this.undoPreview = null;
     clearTerminal();
     this.s.startFreshSession();
     return true;
@@ -984,6 +985,7 @@ export class NodeBridge {
     }
 
     const { baseUrl, currentSession } = this.s;
+    this.undoPreview = null;
     if (!currentSession) {
       clearTerminal();
       this.s.startFreshSession();
@@ -1025,9 +1027,13 @@ export class NodeBridge {
     try {
       const messages = await listMessages(baseUrl, session.id);
       const transcript = limitTranscript(restoreTranscript(messages), TRANSCRIPT_LIMIT);
+      this.undoPreview = null;
       clearTerminal();
       this.s.set({
         currentSession: session,
+        recoverableRunId: null,
+        pendingApproval: null,
+        approvalResolving: false,
         selectedModelProfile: session.model_profile ?? null,
         transcript,
         transcriptEpoch: this.s.transcriptEpoch + 1,
@@ -1400,12 +1406,39 @@ export class NodeBridge {
   }
 
   private async streamResumedRun(baseUrl: string, runId: string, signal: AbortSignal): Promise<void> {
-    const terminalStatus = await this.consumeStream(
-      this.resetTranscriptWhenResumeStarts(streamRunResume(baseUrl, runId, { signal }), runId),
-      signal,
-      "main",
-    );
-    this.reportTerminalStatus(terminalStatus, signal, "main");
+    const saved = this.s.getChannelState("main");
+    let terminal: TerminalOutcome | null = null;
+    try {
+      terminal = await this.consumeStream(
+        this.resetTranscriptWhenResumeStarts(streamRunResume(baseUrl, runId, { signal }), runId),
+        signal,
+        "main",
+      );
+    } finally {
+      // The streamed retry is tentative until the server commits it. Restore
+      // the previous turn on transport errors too, without reviving approval UI.
+      const current = this.s.getChannelState("main");
+      if (
+        saved && current && saved.session?.id === current.session?.id &&
+        (terminal?.status !== "completed" || terminal.replyReplaced === false)
+      ) {
+        this.s.updateChannel("main", {
+          transcript: saved.transcript,
+          toolActivity: saved.toolActivity,
+          turnTokenUsage: saved.turnTokenUsage,
+          tokenUsage: saved.tokenUsage,
+          contextUsage: saved.contextUsage,
+          recoverableRunId: terminal?.status === "completed" ? null : runId,
+          pendingApproval: null,
+          approvalResolving: false,
+        });
+        if (this.s.activeChannel === "main") {
+          clearTerminal();
+          this.s.set({ transcriptEpoch: this.s.transcriptEpoch + 1 });
+        }
+      }
+    }
+    this.reportTerminalStatus(terminal, signal, "main");
   }
 
   private async *resetTranscriptWhenResumeStarts(
@@ -1442,6 +1475,7 @@ export class NodeBridge {
   ): Promise<TerminalOutcome | null> {
     let terminalStatus: StreamTerminalStatus | null = null;
     let terminalReason: string | undefined;
+    let replyReplaced: boolean | undefined;
     const messageBatcher = createTextBatcher((batched) =>
       this.s.applyEventForChannel(channel, { type: "message", text: batched }),
     );
@@ -1482,6 +1516,7 @@ export class NodeBridge {
         if (status) {
           terminalStatus = status;
           terminalReason = event.type === "done" ? event.reason : undefined;
+          replyReplaced = event.type === "done" ? event.replyReplaced : undefined;
         }
       }
     } finally {
@@ -1497,7 +1532,7 @@ export class NodeBridge {
 
     if (signal.aborted) return null;
 
-    return terminalStatus ? { status: terminalStatus, reason: terminalReason } : null;
+    return terminalStatus ? { status: terminalStatus, reason: terminalReason, replyReplaced } : null;
   }
 
   private reportTerminalStatus(

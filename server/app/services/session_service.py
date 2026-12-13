@@ -697,7 +697,7 @@ class SessionService:
         agent_id: str,
         run_id: str,
     ) -> AsyncGenerator[dict, None]:
-        """Validate recovery and discard stale output before opening an SSE response."""
+        """Validate recovery without mutating the transcript before opening SSE."""
         try:
             if self.run_state_store is None:
                 raise HTTPException(503, "Run state is temporarily unavailable")
@@ -728,16 +728,7 @@ class SessionService:
             or not isinstance(user_message.get("content"), str)
         ):
             raise HTTPException(409, "Run message is no longer available for resume")
-        # A newer user turn after this run's message means the session moved past
-        # it; the check is bounded to the tail, which is all that can invalidate
-        # a resume.
-        after_rows = await self.session_repo.get_messages_since(
-            state.session_id, state.message_id, limit=20
-        )
-        if any(
-            row.get("role") == "user" and row.get("kind", "normal") == "normal"
-            for row in after_rows
-        ):
+        if not await self.session_repo.is_current_turn(state.session_id, state.message_id):
             raise HTTPException(
                 409,
                 "Run has a newer user turn and cannot be resumed into this session safely",
@@ -884,6 +875,7 @@ class SessionService:
         run_id: str | None = None
         run = None
         terminal_status = "completed"
+        completed_reply = False
         terminal_reason: str | None = None
         terminal_notice: str | None = None
         terminal_budget: dict | None = None
@@ -898,6 +890,8 @@ class SessionService:
                     user_message = await self.session_repo.add_message(session_id, "user", content)
                     message_id = str(user_message["id"])
                 else:
+                    if not _message_id or not await self.session_repo.is_current_turn(session_id, _message_id):
+                        raise ValueError("The conversation advanced before resume could start")
                     history = list(_history_override or [])
                     message_id = _message_id
             session_meta = await self.session_repo.get_owned(session_id, agent_id)
@@ -1009,7 +1003,8 @@ class SessionService:
                         yield sse("provisional_retract", payload)
                 elif t == "text_delta":
                     chunk = ev.data.get("text", "")
-                    full_reply.append(chunk)
+                    if not ev.data.get("notice"):
+                        full_reply.append(chunk)
                     if not ev.data.get("already_streamed"):
                         yield sse("message", {"text": chunk})
                 elif t == "steering_applied":
@@ -1226,6 +1221,7 @@ class SessionService:
                     terminal_reason = str(ev.data.get("reason", "agent_failed"))
                 elif t == "run_finished":
                     status = ev.data.get("status")
+                    completed_reply = status == "completed"
                     if status in ("completed", "incomplete", "failed"):
                         terminal_status = status
                     reason = ev.data.get("reason")
@@ -1277,33 +1273,17 @@ class SessionService:
                 reply_text = "".join(
                     "".join(chunks) for chunks in visible_provisional_reply.values()
                 ) or "".join(visible_raw_reply)
-            if reply_text:
+            # A dropped stream, rate limit, provisional draft or runtime
+            # notice is never authority to overwrite a useful saved reply.
+            resumed = _resume_run_id is not None
+            if resumed and (not completed_reply or terminal_status != "completed"):
+                reply_text = ""
+            if reply_text.strip():
                 try:
-                    if _resume_run_id is not None and _message_id is not None:
-                        # Only a resumed run that produced a replacement reply may
-                        # delete the interrupted run's stale partial output; a
-                        # resume that fails before producing text keeps it.
-                        #
-                        # discard MUST run before add_message: the discard deletes
-                        # every assistant row between the user message and the next
-                        # user turn, so inserting first would delete the new reply.
-                        # Both steps run inside ONE shielded coroutine: two separate
-                        # shields let a client disconnect (anyio re-delivers the
-                        # cancellation on every loop tick) raise CancelledError —
-                        # a BaseException the except-clause below cannot catch —
-                        # at the await between them, deleting the old reply and
-                        # never inserting the replacement.  As one unit the pair is
-                        # atomic against that cancellation.
-                        async def _persist_replacement() -> dict:
-                            await self.session_repo.discard_assistant_messages_after_user(
-                                session_id,
-                                _message_id,
-                            )
-                            return await self.session_repo.add_message(
-                                session_id, "assistant", reply_text
-                            )
-
-                        msg = await asyncio.shield(_persist_replacement())
+                    if resumed and _message_id is not None:
+                        msg = await asyncio.shield(
+                            self.session_repo.replace_interrupted_reply(session_id, _message_id, reply_text)
+                        )
                     else:
                         msg = await asyncio.shield(
                             self.session_repo.add_message(session_id, "assistant", reply_text)
@@ -1320,6 +1300,8 @@ class SessionService:
             "id": msg["id"] if msg else None,
             "status": terminal_status,
         }
+        if _resume_run_id is not None:
+            done_payload["reply_replaced"] = msg is not None
         if run_id is not None:
             done_payload["run_id"] = run_id
         if terminal_reason:

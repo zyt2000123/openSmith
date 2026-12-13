@@ -810,6 +810,7 @@ async def _run_events_with_runtime(
         failure_text = ExecutionEvent(EventType.TEXT_DELTA, {
             "text": f"⚠️ 执行失败：{type(exc).__name__}（详情见服务端日志）",
         })
+        failure_text.data["notice"] = True
         await boundary.record(failure_text)
         yield failure_text
         failure_event = ExecutionEvent(EventType.FAILED, {

@@ -98,6 +98,14 @@ class FakeSessionRepo:
             return []
         return self.messages[start + 1 : start + 1 + limit]
 
+    async def is_current_turn(self, session_id: str, message_id: str) -> bool:
+        rows = await self.get_messages_since(session_id, message_id, len(self.messages))
+        return not any(m["role"] == "user" and m.get("kind", "normal") == "normal" for m in rows)
+
+    async def replace_interrupted_reply(self, session_id: str, user_message_id: str, content: str):
+        await self.discard_assistant_messages_after_user(session_id, user_message_id)
+        return await self.add_message(session_id, "assistant", content)
+
     async def get_messages_before(
         self, session_id: str, message_id: str, limit: int
     ) -> list[dict]:
@@ -1451,6 +1459,9 @@ async def test_resume_disconnect_keeps_discard_and_insert_atomic(
     async def fake_resume_events(request, runtime, services, run_id):
         yield SimpleNamespace(type=SimpleNamespace(value="run_started"), data={"run_id": run_id})
         yield SimpleNamespace(type=SimpleNamespace(value="text_delta"), data={"text": "resumed reply"})
+        # Only an acknowledged completion may begin a replacement. Exercise
+        # cancellation during persistence, separately from premature EOF.
+        yield SimpleNamespace(type=SimpleNamespace(value="run_finished"), data={"status": "completed"})
         streaming.set()
         await asyncio.sleep(3600)  # park in the engine until the disconnect arrives
 

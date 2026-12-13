@@ -296,6 +296,7 @@ export type StreamEvent =
       type: "done";
       id?: string;
       runId?: string;
+      replyReplaced?: boolean;
       status: StreamTerminalStatus;
       reason?: string;
       budget?: TurnBudget;
@@ -1218,6 +1219,7 @@ const SSE_EVENT_DECODERS: Partial<Record<string, SseEventDecoder>> = {
     const rawBudget = payload.budget && typeof payload.budget === "object" ? objectPayload(payload.budget) : null;
     return {
       type: "done",
+      ...(typeof payload.reply_replaced === "boolean" ? { replyReplaced: payload.reply_replaced } : {}),
       id: payload.id ? String(payload.id) : undefined,
       ...(payload.run_id ? { runId: String(payload.run_id) } : {}),
       ...(typeof payload.reason === "string" && payload.reason ? { reason: payload.reason.slice(0, 500) } : {}),

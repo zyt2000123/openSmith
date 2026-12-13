@@ -80,3 +80,29 @@ test("undo reads a preview before applying and reports partial changes by file",
   assert.match(transcript, /failed · b/);
   assert.match(transcript, /conflict · c/);
 });
+
+
+test("a started resume that fails restores the useful reply in the terminal", async (t) => {
+  const { store, bridge } = connected();
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = String(input);
+    if (url.endsWith("/messages")) {
+      return Response.json([
+        { id: "u", role: "user", content: "question" },
+        { id: "a", role: "assistant", content: "old answer" },
+      ]);
+    }
+    if (url.endsWith("/resume")) {
+      return new Response(
+        'event: run_started\ndata: {"run_id":"run"}\n\nevent: message\ndata: {"text":"new draft"}\n\nevent: done\ndata: {"status":"failed","run_id":"run","reason":"execution_error"}\n\n',
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+    if (url.endsWith("/sessions")) return Response.json([session]);
+    return Response.json({ run_id: "run", session_id: "s1", status: "incomplete" });
+  });
+  await bridge.resumeRun("run");
+  const turn = store.getState().transcript.find((entry) => entry.kind === "turn");
+  assert.equal(turn?.assistantText, "old answer");
+  assert.equal(store.getState().recoverableRunId, "run");
+});

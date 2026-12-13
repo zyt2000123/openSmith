@@ -122,7 +122,7 @@ WHERE source_key LIKE 'message:%'
 # An estimate whose message row is gone can never be matched by the turn-scoped
 # delete above, which reaches the estimate *through* that row.  Resume deletes
 # the assistant messages after the resumed user turn
-# (``discard_assistant_messages_after_user``), so without this the leftovers
+# (``replace_interrupted_reply``), so without this the leftovers
 # accumulate one per resume — and a single one flips the whole panel's
 # ``estimated`` flag, which is the only thing that field is for.
 _ORPHANED_ESTIMATES_DELETE = """

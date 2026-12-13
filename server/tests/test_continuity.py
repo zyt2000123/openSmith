@@ -374,3 +374,29 @@ async def test_preview_masks_credentials_and_refuses_stale_consent(case):
     )
     assert result.json()["reason"] == "preview_changed"
     assert path.read_text() == "later"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_before_resume_completion_keeps_saved_reply(case):
+    run_id = await case.partial_run()
+    stream = await case.svc.prepare_resume_run(case.agent, run_id)
+    async for event in stream:
+        if event["event"] == "message":
+            break
+    else:
+        pytest.fail("The model did not stream an answer")
+    await stream.aclose()
+    assert await case.answers() == ["useful partial"]
+
+
+@pytest.mark.asyncio
+async def test_newer_turn_while_resuming_prevents_commit(case):
+    run_id = await case.partial_run()
+    stream = await case.svc.prepare_resume_run(case.agent, run_id)
+    async for event in stream:
+        if event["event"] == "message":
+            await case.messages.add_message(case.sid, "user", "newer request")
+            break
+    done = await terminal(stream)
+    assert done["status"] == "failed"
+    assert await case.answers() == ["useful partial"]

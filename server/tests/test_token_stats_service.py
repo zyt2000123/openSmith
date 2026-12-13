@@ -1246,7 +1246,7 @@ async def test_sync_clears_estimates_whose_message_was_discarded(
     """P3 regression: an estimate outlives the message row it was derived from.
 
     Resuming an interrupted run deletes the assistant messages after the resumed
-    user turn (``discard_assistant_messages_after_user``).  The turn-scoped
+    user turn (``replace_interrupted_reply``).  The turn-scoped
     delete reaches an estimate *through* its message row, so once that row is
     gone the estimate can never be matched again: one leaks per resume, and a
     single leftover is enough to mark the whole panel ``estimated``.
