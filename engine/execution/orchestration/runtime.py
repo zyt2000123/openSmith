@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
@@ -46,6 +47,11 @@ class EngineRequest:
     ephemeral: bool = False
     read_only_tools: bool = False
     budget: TaskBudgetLimits | None = None
+    # Optional delivery barrier. The embedding owns storage. A failed delivery
+    # must not publish a completed run or teach memory that delivery succeeded.
+    commit_reply: Callable[[str], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 @dataclass(frozen=True)

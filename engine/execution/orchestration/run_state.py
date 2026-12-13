@@ -689,6 +689,15 @@ class RunStateStore:
                 recovered.append(run_id)
         return recovered
 
+    def invalidate_verification(self, run_id: str, *, session_id: str) -> None:
+        """A rewind changes tested files outside the tool event stream."""
+        with self._lock:
+            state = self.get(run_id)
+            if not state or state.session_id != session_id or not state.test_result:
+                return
+            state.test_result = None
+            self.save(state)
+
     def list_states(self) -> list[RunState]:
         """Return readable run states for startup reconciliation.
 

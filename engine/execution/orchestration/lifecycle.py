@@ -740,7 +740,7 @@ async def _run_events_with_runtime(
                 prefix_cache_key=getattr(s, "prefix_cache_key", None),
                 hook_registry=services.hook_registry,
             ):
-                if event.type == EventType.TEXT_DELTA:
+                if event.type == EventType.TEXT_DELTA and not event.data.get("notice"):
                     full_text.append(str(event.data.get("text", "")))
                 elif event.type == EventType.STEERING_APPLIED:
                     items = event.data.get("items")
@@ -826,6 +826,20 @@ async def _run_events_with_runtime(
         drained = True
     finally:
         cancellation: asyncio.CancelledError | None = None
+        answer = "".join(full_text)
+        if drained and terminal_status == "completed" and request.commit_reply and answer.strip():
+            # The model has finished, but the run can only be completed once
+            # its final answer is durable. A failed commit remains resumable.
+            try:
+                await request.commit_reply(answer)
+            except asyncio.CancelledError as exc:
+                terminal_status = "cancelled"
+                terminal_reason = "consumer_disconnected"
+                cancellation = exc
+            except Exception:
+                logger.exception("failed to commit completed reply (run=%s)", run_id)
+                terminal_status = "failed"
+                terminal_reason = "reply_persistence_failed"
         if (
             drained
             and not request.ephemeral
@@ -849,7 +863,7 @@ async def _run_events_with_runtime(
                 with generation_context(run_id=run_id, session_id=runtime.session_id):
                     memory_persist_failed = not await asyncio.wait_for(
                         _persist_runtime_learning(
-                            memory_root, effective_user_message, "".join(full_text), had_tools, services,
+                            memory_root, effective_user_message, answer, had_tools, services,
                             terminal_status=terminal_status,
                             terminal_reason=terminal_reason,
                         ),

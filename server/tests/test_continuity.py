@@ -219,7 +219,24 @@ async def test_resume_preserves_useful_content_on_failure(case, mode):
         assert await case.answers() == ["replacement answer"]
     else:
         assert result["status"] == "failed"
-        assert "useful partial" in await case.answers()
+        assert await case.answers() == ["useful partial"]
+        assert result["reply_replaced"] is False
+        assert case.store.get(run_id).status == RunStatus.FAILED
+        if mode == "database_failure":
+            assert result["reason"] == "reply_persistence_failed"
+            for action in ("INSERT", "UPDATE"):
+                await db.execute(f"DROP TRIGGER fail_replacement_{action}")
+            await db.commit()
+        case.model.rate_limited = False
+        (record,) = (
+            await case.client.get(
+                "/api/agent/continuity", params={"working_dir": str(case.root)}
+            )
+        ).json()
+        assert record["resumable"]
+        retry = await terminal(await case.svc.prepare_resume_run(case.agent, run_id))
+        assert retry["status"] == "completed" and retry["reply_replaced"]
+        assert await case.answers() == ["replacement answer"]
 
 
 @pytest.mark.asyncio
@@ -693,3 +710,58 @@ async def test_bare_lookup_shows_completed_without_reopening_and_scopes_prefix_t
     )
     assert restored.status_code == 409
     assert await case.answers() == ["useful partial"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delivery_stays_resumable_without_losing_the_reply(
+    case, monkeypatch
+):
+    import asyncio
+
+    run_id = await case.partial_run()
+
+    async def cancel(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(case.messages, "replace_interrupted_reply", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await terminal(await case.svc.prepare_resume_run(case.agent, run_id))
+    assert await case.answers() == ["useful partial"]
+    assert case.store.get(run_id).status == RunStatus.CANCELLED
+    (record,) = (
+        await case.client.get(
+            "/api/agent/continuity", params={"working_dir": str(case.root)}
+        )
+    ).json()
+    assert record["resumable"]
+
+
+@pytest.mark.asyncio
+async def test_rewind_clears_verification_only_after_files_change(case):
+    from engine.tool.snapshot import get_snapshot
+
+    rid = await case.partial_run()
+    path = case.root / "verified.txt"
+    snapshot = get_snapshot(case.sid)
+    snapshot.track(str(path), run_id=rid)
+    path.write_text("tested")
+    snapshot.record_written(str(path), run_id=rid)
+    state = case.store.get(rid)
+    state.test_result = {"runner": "pytest", "exit_code": 0, "result_hash": "a" * 64}
+    case.store.save(state)
+    preview = await case.svc.rewind_session(
+        case.agent, case.sid, run_id=rid, preview=True
+    )
+    assert case.store.get(rid).test_result
+    response = await case.client.post(
+        f"/api/agent/sessions/{case.sid}/rewind",
+        json={"run_id": rid, "preview_token": preview["preview_token"]},
+    )
+    assert response.json()["deleted_files"] == [str(path.resolve())]
+    assert case.store.get(rid).test_result is None
+    (record,) = (
+        await case.client.get(
+            "/api/agent/continuity", params={"working_dir": str(case.root)}
+        )
+    ).json()
+    assert record["verification"] == "unknown" and record["file_count"] == 0

@@ -773,12 +773,13 @@ async def test_resume_that_fails_before_text_preserves_the_partial_reply(
 
 
 @pytest.mark.asyncio
-async def test_resume_that_retracts_everything_preserves_the_partial_reply(
+@pytest.mark.parametrize("retract", [True, False])
+async def test_resume_without_committed_text_preserves_the_partial_reply(
+    retract: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Even a resumed run whose provisional drafts are all retracted (so nothing
-    survives to be persisted) must not delete the interrupted run's partials."""
+    """A provisional draft alone never supersedes a saved answer."""
     repo = FakeSessionRepo()
     repo.identity_id = "smith"
     identities_dir = tmp_path / "identities"
@@ -804,7 +805,9 @@ async def test_resume_that_retracts_everything_preserves_the_partial_reply(
     async def fake_resume_events(request, runtime, services, run_id):
         yield SimpleNamespace(type=SimpleNamespace(value="run_started"), data={"run_id": run_id})
         yield SimpleNamespace(type=SimpleNamespace(value="provisional_text_delta"), data={"provision_id": "draft-1", "text": "draft"})
-        yield SimpleNamespace(type=SimpleNamespace(value="provisional_retract"), data={"provision_id": "draft-1", "reason": "withdrawn"})
+        if retract:
+            yield SimpleNamespace(type=SimpleNamespace(value="provisional_retract"), data={"provision_id": "draft-1", "reason": "withdrawn"})
+        yield SimpleNamespace(type=SimpleNamespace(value="text_delta"), data={"text": "runtime notice", "notice": True})
         yield SimpleNamespace(type=SimpleNamespace(value="run_finished"), data={"status": "completed"})
 
     def fake_resume_stream(request, runtime, services, run_id):

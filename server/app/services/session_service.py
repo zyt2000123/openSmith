@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from engine.execution import (
     EngineRequest,
+    RunStateError,
     RunStateStore,
     RunStatus,
     STEERING_BROKER,
@@ -386,12 +387,22 @@ class SessionService:
             for file in result["files"]:
                 file["diff"] = _redact_snapshot_text(file["diff"])
             return result
+
+        def apply_rewind() -> dict:
+            result = snap.rewind_run(run_id, preview_token=preview_token, confirm_legacy=confirm_legacy)
+            changed = result["restored_files"] or result["deleted_files"]
+            if changed and self.run_state_store is not None:
+                try:
+                    self.run_state_store.invalidate_verification(result["run_id"], session_id=session_id)
+                except (RunStateError, ValueError, OSError):
+                    # The files are already changed. Still report every outcome.
+                    logger.warning("Cannot clear old test result after rewind", exc_info=True)
+            return result
+
         async with _session_turn_lock(session_id):
             if STEERING_BROKER.active_run_id(session_id):
                 raise HTTPException(409, "Wait for the current run to finish before rewinding")
-            return await asyncio.to_thread(
-                snap.rewind_run, run_id, preview_token=preview_token, confirm_legacy=confirm_legacy
-            )
+            return await asyncio.to_thread(apply_rewind)
 
     async def _cleanup_session_resources(self, session_id: str) -> None:
         from common import config as common_config
@@ -911,8 +922,13 @@ class SessionService:
                     max_cost_usd=budget.get("max_cost_usd"),
                     unpriced_cost_policy=budget.get("unpriced_cost_policy", "warn_only"),
                 )
+            async def commit_resumed_reply(text: str) -> None:
+                nonlocal msg
+                msg = await self.session_repo.replace_interrupted_reply(session_id, message_id, text)
+
             request = EngineRequest(
                 message=content,
+                commit_reply=commit_resumed_reply if _resume_run_id is not None else None,
                 history=history,
                 context=context,
                 forced_skill=skill_name,
@@ -1203,6 +1219,8 @@ class SessionService:
                         terminal_status = status
                     reason = ev.data.get("reason")
                     terminal_reason = reason if isinstance(reason, str) and reason else None
+                    if terminal_reason == "reply_persistence_failed":
+                        terminal_notice = "回复保存失败，已保留原答复，可重试。"
                     raw_budget = ev.data.get("budget")
                     if isinstance(raw_budget, dict):
                         limits = raw_budget.get("limits") if isinstance(raw_budget.get("limits"), dict) else {}
@@ -1242,8 +1260,9 @@ class SessionService:
                     await close_run()
                 except Exception:
                     logger.warning("failed to close agent run (session=%s)", session_id, exc_info=True)
+            resumed = _resume_run_id is not None
             reply_text = "".join(full_reply)
-            if not reply_text:
+            if not reply_text and not resumed:
                 # Direct provider text and active provisional drafts have already
                 # reached the client.  On disconnect preserve exactly that visible
                 # state, but never persist drafts that were explicitly retracted.
@@ -1252,15 +1271,14 @@ class SessionService:
                 ) or "".join(visible_raw_reply)
             # A dropped stream, rate limit, provisional draft or runtime
             # notice is never authority to overwrite a useful saved reply.
-            resumed = _resume_run_id is not None
             if resumed and (not completed_reply or terminal_status != "completed"):
                 reply_text = ""
-            if reply_text.strip():
+            if msg is None and reply_text.strip():
                 try:
-                    if resumed and _message_id is not None:
-                        msg = await asyncio.shield(
-                            self.session_repo.replace_interrupted_reply(session_id, _message_id, reply_text)
-                        )
+                    if resumed:
+                        # Compatibility with stream adapters that acknowledge
+                        # completion without calling the delivery barrier.
+                        await asyncio.shield(commit_resumed_reply(reply_text))
                     else:
                         msg = await asyncio.shield(
                             self.session_repo.add_message(session_id, "assistant", reply_text)
