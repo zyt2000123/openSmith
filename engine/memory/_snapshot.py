@@ -19,6 +19,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._files import atomic_write_text, interprocess_file_lock
+from .projects import is_project_root
+
 logger = logging.getLogger(__name__)
 
 # Only these paths ever enter the index, and they are named explicitly on every
@@ -60,6 +63,15 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _tracked_views(root: Path) -> tuple[str, ...]:
+    if is_project_root(root):
+        return ("memory/durable.md", "memory/recent.jsonl", "memory/.compile_offset")
+    if (root / "projects").is_dir():
+        # Even an older profile Git repository must leave unassigned files alone.
+        return ("context.md",)
+    return TRACKED_VIEWS
+
+
 def snapshot_views(agent_root: Path, message: str) -> bool:
     """Commit the rendered views under *agent_root*; return whether a commit landed.
 
@@ -76,7 +88,10 @@ def snapshot_views(agent_root: Path, message: str) -> bool:
                 )
                 return False
 
-        present = [name for name in TRACKED_VIEWS if (agent_root / name).is_file()]
+        present = [
+            name for name in _tracked_views(agent_root)
+            if (agent_root / name).is_file() and not (agent_root / name).is_symlink()
+        ]
         if not present:
             return False
 
@@ -182,7 +197,7 @@ class MemorySnapshot:
 
 def list_snapshots(agent_root: Path, limit: int = 20) -> list[MemorySnapshot]:
     """Most recent snapshots first; empty when git or the repository is absent."""
-    if limit <= 0:
+    if limit <= 0 or not (agent_root / ".git").is_dir():
         return []
     try:
         log = _git(
@@ -194,7 +209,7 @@ def list_snapshots(agent_root: Path, limit: int = 20) -> list[MemorySnapshot]:
             # message in two.
             "--format=%H%x1f%cI%x1f%s",
             "--",
-            *TRACKED_VIEWS,
+            *_tracked_views(agent_root),
         )
         if log.returncode != 0:
             logger.warning("memory snapshot: git log failed: %s", log.stderr.strip()[:200])
@@ -219,6 +234,17 @@ def restore_snapshot(agent_root: Path, ref: str) -> bool:
     undoable.  A restore that destroyed the only copy of what it replaced would
     move the data loss one step along instead of preventing it.
     """
+    if is_project_root(agent_root) and (agent_root / ".git").is_dir():
+        memory = agent_root / "memory"
+        with interprocess_file_lock(memory / ".maintenance"), interprocess_file_lock(memory / ".evidence"):
+            return _restore_locked(agent_root, ref)
+    if (agent_root / "projects").is_dir():
+        with interprocess_file_lock(agent_root / "context.md"):
+            return _restore_locked(agent_root, ref)
+    return _restore_locked(agent_root, ref)
+
+
+def _restore_locked(agent_root: Path, ref: str) -> bool:
     if not _REF_PATTERN.match(ref):
         logger.warning("memory snapshot: refusing to restore malformed ref %r", ref)
         return False
@@ -230,7 +256,7 @@ def restore_snapshot(agent_root: Path, ref: str) -> bool:
         snapshot_views(agent_root, f"memory: state before restoring {ref[:12]}")
 
         restored = []
-        for name in TRACKED_VIEWS:
+        for name in _tracked_views(agent_root):
             # A file the commit never had is left alone rather than deleted:
             # `git checkout <ref> -- <path>` fails for it, and removing live
             # evidence to complete a rollback trades one loss for another.
@@ -240,6 +266,17 @@ def restore_snapshot(agent_root: Path, ref: str) -> bool:
             logger.warning("memory snapshot: nothing restored from %s", ref)
             return False
 
+        if is_project_root(agent_root) and "memory/recent.jsonl" in restored:
+            memory = agent_root / "memory"
+            # Project recovery must never replay old preferences over the
+            # current shared context. Only the durable cursor travels with Git.
+            with (memory / "recent.jsonl").open("rb") as source:
+                count = sum(1 for _ in source)
+            atomic_write_text(memory / ".compile_offset_context", str(count))
+            if "memory/.compile_offset" not in restored:
+                atomic_write_text(memory / ".compile_offset", "0")
+            for name in (".fp_context", ".fp_durable"):
+                (memory / name).unlink(missing_ok=True)
         snapshot_views(agent_root, f"memory: restored {ref[:12]} ({len(restored)} file(s))")
         return True
     except (OSError, subprocess.SubprocessError) as exc:

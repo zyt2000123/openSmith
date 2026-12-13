@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from .projects import is_project_root
 from ._files import (
     append_private_lines,
     atomic_write_text,
@@ -36,6 +37,9 @@ MemoryMaintenance = Callable[[Path], Awaitable[bool]]
 _COMPILE_INTERVAL = 10
 _MAX_EVENT_VALUE_CHARS = 16_000
 _MAX_LEARNING_SIGNALS = 16
+
+_PROJECT_CUE = re.compile(r"项目|仓库|工程|目录|\b(project|repository|workspace|repo)\b", re.I)
+_USER_CUE = re.compile(r"偏好|我的习惯|语言|称呼|回答方式|\b(preferences?|language|my name)\b", re.I)
 
 _LEARNING_SIGNAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("forget", "user", re.compile(r"忘记|不要再记|forget\b", re.IGNORECASE)),
@@ -177,9 +181,17 @@ async def save_conversation_memory(
         entries.append(work_entry)
     if explicit_signal is not None or stable_signals:
         kind, scope = explicit_signal or ("pattern", "user")
+        if is_project_root(agent_dir) and scope == "user" and explicit_signal is not None:
+            if _PROJECT_CUE.search(user_msg) or (
+                kind in {"forget", "correction"} and not _USER_CUE.search(user_msg)
+            ):
+                scope = "project"
+        # Repeated observations summarize collaboration style. Never send the
+        # unrelated project task or tool output to the shared-context compiler.
+        shared = is_project_root(agent_dir) and scope == "user"
         signal_entry = {
-            "task": bounded_task,
-            "summary": bounded_summary,
+            "task": "Collaboration preferences" if shared and not explicit_signal else bounded_task,
+            "summary": "" if shared else bounded_summary,
             "timestamp": now,
             "kind": kind,
             "scope": scope,

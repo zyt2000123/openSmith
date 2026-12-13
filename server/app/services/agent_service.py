@@ -146,7 +146,7 @@ class AgentService:
             expected_kind=expected_kind,
         )
 
-    def memory_maintenance(self) -> MemoryMaintenanceOut:
+    def memory_maintenance(self, working_dir: str | None = None) -> MemoryMaintenanceOut:
         """Report deferred memory maintenance so a client can show it.
 
         Compilation, periodic candidate curation, and dreaming are scheduled
@@ -157,9 +157,18 @@ class AgentService:
         """
         from engine.memory import memory_maintenance_status
 
-        return MemoryMaintenanceOut(
-            **memory_maintenance_status(common_config.PATHS.agent_dir / "memory")
-        )
+        from fastapi import HTTPException
+
+        from engine.memory.projects import project_memory_dir
+
+        if working_dir is None:
+            # An old client without a checkout must never see legacy diagnostics.
+            return MemoryMaintenanceOut(compile="idle", dream="idle", topic_sync="idle")
+        try:
+            memory = project_memory_dir(common_config.PATHS.agent_dir, working_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(422, "Project memory unavailable") from exc
+        return MemoryMaintenanceOut(**memory_maintenance_status(memory))
 
     async def list_messages(
         self,

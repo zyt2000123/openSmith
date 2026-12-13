@@ -383,6 +383,20 @@ class MemoryMaintenanceService:
         _clear_retry_attempt(memory_dir, kind)
 
     @classmethod
+    def needs_idle_tick(cls, memory_dir: Path) -> bool:
+        """Filter the idle scan without loading every project's audit history."""
+        root = memory_dir.resolve()
+        for kind in MAINTENANCE_KINDS:
+            task = cls._background_tasks.get((root, kind))
+            if task is not None and not task.done():
+                return False
+        return any(cls._is_pending(kind, memory_dir) for kind in MAINTENANCE_KINDS)
+
+    @classmethod
+    def request_compilation(cls, memory_dir: Path) -> None:
+        cls._mark_pending("compile", memory_dir)
+
+    @classmethod
     def maintenance_status(cls, memory_dir: Path) -> dict[str, object]:
         """Report, per maintenance kind, whether work is running or still owed.
 

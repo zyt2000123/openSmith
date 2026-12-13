@@ -671,8 +671,15 @@ export async function listSkills(baseUrl: string): Promise<SkillSummary[]> {
  * tasks that outlive the turn that scheduled them, so no per-run SSE stream
  * can carry their state — it is polled.
  */
+export function projectCwd(): string {
+  return process.env.SMITH_PROJECT_CWD?.trim() || process.cwd();
+}
+
 export async function fetchMemoryMaintenance(baseUrl: string): Promise<MemoryMaintenance> {
-  const maintenance = await request<MemoryMaintenance>(baseUrl, "/api/agent/memory/status");
+  const maintenance = await request<MemoryMaintenance>(
+    baseUrl,
+    `/api/agent/memory/status?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
   return {
     ...maintenance,
     last_error: maintenance.last_error ? sanitizeTerminalText(maintenance.last_error) : maintenance.last_error,

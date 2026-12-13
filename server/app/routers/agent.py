@@ -54,8 +54,13 @@ async def ensure_profile(svc: AgentService = Depends(get_agent_service)):
 
 
 @router.get("/memory/status", response_model=MemoryMaintenanceOut)
-async def memory_status(svc: AgentService = Depends(get_agent_service)):
-    return svc.memory_maintenance()
+async def memory_status(
+    working_dir: str | None = Query(default=None, min_length=1),
+    svc: AgentService = Depends(get_agent_service),
+):
+    if working_dir is None:
+        return svc.memory_maintenance()
+    return svc.memory_maintenance(working_dir)
 
 
 @router.get("/sessions", response_model=list[SessionOut])

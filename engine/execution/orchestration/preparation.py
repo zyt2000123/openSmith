@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
@@ -21,6 +21,7 @@ from engine.execution.pipeline.pipeline_context import (
 )
 from engine.execution.pipeline.skill_chain import SkillChain, load_gate_content
 from engine.execution.routing.task_router import route_task
+from engine.memory.projects import prepare_project_memory, project_memory_dir
 from engine.execution.runtime_control import initial_runtime_control_prompt
 from engine.identity import IdentityCatalog, IdentitySpec, RouteDecision
 from engine.safety.eval_guard import EVAL_SENSITIVE_GUIDANCE, detect_eval_sensitive
@@ -61,6 +62,7 @@ class AgentSetup(NamedTuple):
     state_dir: Path
     working_dir: Path
     disabled_skill_names: frozenset[str]
+    memory_dir: Path
 
 
 def merge_request_context(user_message: str, context: str | None) -> str:
@@ -338,7 +340,8 @@ async def prepare_runtime(
             and sandbox_profile.default_network == "loopback_only"
         )
     bind_snapshot_tools(services, runtime.session_id)
-    bind_memory_ops_tool(services, state_dir)
+    memory_dir = project_memory_dir(state_dir, working_dir)
+    bind_memory_ops_tool(services, memory_dir.parent)
     bind_todo_tool(services, state_dir, runtime.session_id)
     bind_sensitive_rule_tools(services)
     # Bound before the enabled-tools allowlist is computed: an empty or
@@ -445,10 +448,12 @@ async def prepare_runtime(
     from engine.memory.compile import assemble_memory, ensure_durable_template
 
     try:
-        ensure_durable_template(state_dir / "memory")
+        if not request.ephemeral:
+            prepare_project_memory(memory_dir)
+            await asyncio.to_thread(ensure_durable_template, memory_dir)
     except Exception:
         logger.warning("failed to initialize durable memory template", exc_info=True)
-    memory_text = assemble_memory(state_dir / "memory")
+    memory_text = assemble_memory(memory_dir)
     eval_guidance = (
         EVAL_SENSITIVE_GUIDANCE if detect_eval_sensitive(request.message) else ""
     )
@@ -547,6 +552,7 @@ async def prepare_runtime(
         state_dir=state_dir,
         working_dir=working_dir,
         disabled_skill_names=frozenset(disabled_skills),
+        memory_dir=memory_dir,
     )
 
 

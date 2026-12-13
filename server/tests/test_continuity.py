@@ -21,8 +21,7 @@ from app.services.engine_runtime import build_engine_runtime
 from app.services.session_service import SessionService
 from common import config
 from common.database import close_db
-from engine.execution import EngineRequest, RunStateStore, RunStatus
-from engine.execution.orchestration.preparation import prepare_runtime
+from engine.execution import EngineRequest, RunStateStore, RunStatus, reply_with_runtime
 from engine.llm.contracts import ChatResponse, LLMResponseError
 from engine.llm.model_config import LLMUsage, resolve_llm_config
 from engine.tool.interface import ToolCall
@@ -35,7 +34,8 @@ class OfflineModel:
     model = "local-fake"
     rate_limited = False
 
-    async def chat(self, *args, **kwargs):
+    async def chat(self, messages, *args, **kwargs):
+        self.prompt = messages[0]["content"]
         if self.rate_limited:
             raise LLMResponseError("LLM request failed (HTTP 429)")
         return ChatResponse(text="replacement answer")
@@ -275,12 +275,7 @@ async def test_trigger_requires_action_intent(case, question, expected):
         case.agent, "Smith", session_id=case.sid, llm_client_manager=case.model
     )
     try:
-        setup = await prepare_runtime(
-            EngineRequest(message=question, working_dir=str(case.root)),
-            runtime,
-            services,
-        )
-        assert setup.route.pipeline_id == expected
+        assert runtime.identity_catalog.resolve(question).pipeline_id == expected
     finally:
         await services.close()
 
@@ -305,15 +300,15 @@ async def test_unassigned_legacy_project_memory_is_not_assumed_to_belong_to_b(
         case.agent, "Smith", session_id=case.sid, llm_client_manager=case.model
     )
     try:
-        setup = await prepare_runtime(
-            EngineRequest(message="Which package manager?", working_dir=str(b)),
+        await reply_with_runtime(
+            EngineRequest(
+                message="Which package manager?", working_dir=str(b), ephemeral=True
+            ),
             runtime,
             services,
         )
-        assert (
-            "RULE_BETA" in setup.system_prompt and "SHARED_PREF" in setup.system_prompt
-        )
-        leaked = "ALPHA_ONLY" in setup.system_prompt
+        assert "RULE_BETA" in case.model.prompt and "SHARED_PREF" in case.model.prompt
+        leaked = "ALPHA_ONLY" in case.model.prompt
         assert not leaked, "Unassigned project A memory appeared in the prompt for B"
     finally:
         await services.close()
@@ -353,6 +348,7 @@ async def test_overlapping_run_prefix_is_ambiguous(case):
     assert response.status_code == 409
     assert "ambiguous" in response.json()["detail"].lower()
 
+
 @pytest.mark.asyncio
 async def test_preview_masks_credentials_and_refuses_stale_consent(case):
     from engine.tool.snapshot import get_snapshot
@@ -370,7 +366,10 @@ async def test_preview_masks_credentials_and_refuses_stale_consent(case):
     path.write_text("later")
     result = await case.client.post(
         base,
-        json={"run_id": preview.json()["run_id"], "preview_token": preview.json()["preview_token"]},
+        json={
+            "run_id": preview.json()["run_id"],
+            "preview_token": preview.json()["preview_token"],
+        },
     )
     assert result.json()["reason"] == "preview_changed"
     assert path.read_text() == "later"
@@ -412,13 +411,20 @@ async def test_newer_turn_while_resuming_prevents_commit(case):
         ("no-such-toolkit", False, "smith", "not installed"),
     ],
 )
-async def test_explain_unavailable_explicit_skill(case, isolated, name, disabled, identity, reason):
+async def test_explain_unavailable_explicit_skill(
+    case, isolated, name, disabled, identity, reason
+):
     from engine.skill.settings import set_skill_enabled
 
     if disabled:
         set_skill_enabled(isolated.agent_dir, name, enabled=False)
     stream = await case.svc.prepare_stream_message(
-        case.agent, case.sid, "TDD", skill_name=name, identity_id=identity, working_dir=str(case.root)
+        case.agent,
+        case.sid,
+        "TDD",
+        skill_name=name,
+        identity_id=identity,
+        working_dir=str(case.root),
     )
     done = await terminal(stream)
     assert done["status"] == "incomplete"
@@ -426,7 +432,9 @@ async def test_explain_unavailable_explicit_skill(case, isolated, name, disabled
 
 
 @pytest.mark.asyncio
-async def test_config_source_precedence_and_missing_fields(client, isolated, monkeypatch):
+async def test_config_source_precedence_and_missing_fields(
+    client, isolated, monkeypatch
+):
     from common.yaml_utils import save_yaml
 
     monkeypatch.delenv("AGENTSMITH_LLM_API_KEY")
@@ -434,17 +442,29 @@ async def test_config_source_precedence_and_missing_fields(client, isolated, mon
     assert not partial["configured"]
     assert partial["effective"]["missing"] == ["api_key"]
     assert partial["effective"]["connectivity"] == "unchecked"
-    save_yaml(isolated.data_dir / "config.yaml", {"llm": {"api_key": "file-key", "model": "base"}})
-    save_yaml(isolated.agent_dir / "config.yaml", {
-        "llm": {"routes": {"interactive": {"model": "runtime-route", "api_key": "route-key"}}}
-    })
+    save_yaml(
+        isolated.data_dir / "config.yaml",
+        {"llm": {"api_key": "file-key", "model": "base"}},
+    )
+    save_yaml(
+        isolated.agent_dir / "config.yaml",
+        {
+            "llm": {
+                "routes": {
+                    "interactive": {"model": "runtime-route", "api_key": "route-key"}
+                }
+            }
+        },
+    )
     response = await client.get("/api/config/llm")
     assert "route-key" not in response.text and "file-key" not in response.text
     public = response.json()
     assert public["model"] == "base"
     assert public["configured"]
     assert public["effective"]["sources"]["api_key"] == "runtime.routes.interactive"
-    assert public["effective"]["model"] == resolve_llm_config()["model"] == "runtime-route"
+    assert (
+        public["effective"]["model"] == resolve_llm_config()["model"] == "runtime-route"
+    )
     saved = await client.post("/api/config/llm", json={"vendor": "Private relay"})
     assert saved.status_code == 200
     assert "route-key" not in (isolated.data_dir / "config.yaml").read_text()
@@ -454,8 +474,91 @@ async def test_config_source_precedence_and_missing_fields(client, isolated, mon
 async def test_doctor_checks_effective_settings_without_a_model_request(case, isolated):
     from engine.sandbox.doctor import run_doctor_async
 
-    report = await run_doctor_async(cwd=case.root, data_dir=isolated.data_dir, run_probes=False, check_llm=True)
+    report = await run_doctor_async(
+        cwd=case.root, data_dir=isolated.data_dir, run_probes=False, check_llm=True
+    )
     check = next(item for item in report.checks if item.id == "llm.config")
     assert check.status == "pass"
     assert "environment" in check.summary
     assert "test-placeholder-only" not in str(report.to_dict())
+
+
+@pytest.mark.asyncio
+async def test_restart_and_compilation_scope_follow_the_git_project(case, isolated):
+    from engine.memory.projects import project_memory_dir
+
+    profile = isolated.agent_dir
+    (profile / "context.md").write_text(
+        "# Smith Context\n\n## Confirmed Preferences\n- SHARED_LANGUAGE\n"
+    )
+    roots = [case.root / name for name in ("alpha", "beta")]
+    for directory, marker in zip(roots, ("ALPHA_PNPM", "BETA_NPM")):
+        (directory / ".git").mkdir(parents=True)
+        (directory / "src").mkdir()
+        memory = project_memory_dir(profile, directory)
+        memory.mkdir(parents=True)
+        (memory / "durable.md").write_text(
+            f"# Durable Project Memory\n\n## Verified Outcomes\n- {marker}\n"
+        )
+    for directory, expected, absent in (
+        (roots[0], "ALPHA_PNPM", "BETA_NPM"),
+        (roots[1], "BETA_NPM", "ALPHA_PNPM"),
+        (roots[0] / "src", "ALPHA_PNPM", "BETA_NPM"),
+    ):
+        runtime, services = build_engine_runtime(
+            case.agent, "Smith", session_id=case.sid, llm_client_manager=case.model
+        )
+        try:
+            await reply_with_runtime(
+                EngineRequest(
+                    message="package manager?",
+                    working_dir=str(directory),
+                    ephemeral=True,
+                ),
+                runtime,
+                services,
+            )
+            assert "SHARED_LANGUAGE" in case.model.prompt
+            assert expected in case.model.prompt and absent not in case.model.prompt
+        finally:
+            await services.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_tick_only_retries_scoped_stores(case, isolated, monkeypatch):
+    from app.services import scheduler
+    from engine.memory.maintenance import MemoryMaintenanceService
+    from engine.memory.projects import project_memory_dir
+
+    profile = isolated.agent_dir
+    legacy = profile / "memory"
+    MemoryMaintenanceService.request_compilation(legacy)
+    roots = [case.root / name for name in ("A", "B", "C")]
+    for root in roots:
+        root.mkdir()
+    stores = [project_memory_dir(profile, root) for root in roots]
+    for store in stores[:2]:
+        MemoryMaintenanceService.request_compilation(store)
+    status = "/api/agent/memory/status"
+    for root, expected in zip(roots, ("pending", "pending", "idle")):
+        result = await case.client.get(status, params={"working_dir": str(root)})
+        assert result.json()["compile"] == expected
+    assert not stores[2].exists()
+    assert (await case.client.get(status)).json()["compile"] == "idle"
+    assert (
+        await case.client.get(
+            status, params={"working_dir": str(case.root / "missing")}
+        )
+    ).status_code == 422
+    visited = []
+
+    async def tick(memory, services):
+        visited.append(memory)
+        if len(visited) == 1:
+            raise RuntimeError("one project failed")
+        return True
+
+    monkeypatch.setattr(scheduler, "run_memory_idle_tick", tick)
+    monkeypatch.setattr(scheduler, "build_memory_maintenance_services", OfflineModel)
+    assert not await scheduler.run_memory_maintenance_tick()
+    assert set(visited) == set(stores[:2])

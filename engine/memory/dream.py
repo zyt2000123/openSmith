@@ -25,10 +25,12 @@ from .compile import _read_offset
 from ._files import (
     MEMORY_LAYER_FILES,
     atomic_write_text,
+    interprocess_file_lock,
     safe_file_in_dir,
     safe_markdown_files,
     sanitize_memory_text,
 )
+from .projects import context_root
 from .history import append_memory_history
 from .policy import MemoryPolicyError, load_memory_policy, resolve_view_path
 
@@ -129,6 +131,8 @@ async def run_dream(
     # or not the cleanup above succeeded, because the objects are there either
     # way.
     await asyncio.to_thread(compact_snapshots, memory_dir.parent)
+    if context_root(memory_dir) != memory_dir.parent:
+        await asyncio.to_thread(compact_snapshots, context_root(memory_dir))
 
     if not report.errors:
         await asyncio.to_thread(
@@ -147,6 +151,11 @@ async def run_dream(
 
 
 def _sanitize_all_layers(memory_dir: Path, report: DreamReport) -> None:
+    with interprocess_file_lock(context_root(memory_dir) / "context.md"):
+        _sanitize_locked(memory_dir, report)
+
+
+def _sanitize_locked(memory_dir: Path, report: DreamReport) -> None:
     """Scan all memory files for secrets and instruction-like content.
 
     Sanitizing is the second writer of the rendered views, and the only one that
@@ -158,6 +167,7 @@ def _sanitize_all_layers(memory_dir: Path, report: DreamReport) -> None:
     secrets_removed = 0
     injections_removed = 0
     sanitized_files = 0
+    changed_roots: set[Path] = set()
     # Deliberately no pre-write snapshot here, unlike every other writer: the
     # text being replaced is the text that contains the leaked secret, and
     # committing it would park that secret in git history permanently -- the one
@@ -184,6 +194,8 @@ def _sanitize_all_layers(memory_dir: Path, report: DreamReport) -> None:
             secrets_removed += file_secrets
             injections_removed += file_injections
             sanitized_files += 1
+            shared = context_root(memory_dir)
+            changed_roots.add(shared if md_file == shared / "context.md" else memory_dir.parent)
             append_memory_history(
                 memory_dir,
                 target=md_file.name,
@@ -192,9 +204,9 @@ def _sanitize_all_layers(memory_dir: Path, report: DreamReport) -> None:
                 old_text=content,
                 new_text=cleaned,
             )
-    if sanitized_files:
+    for root in changed_roots:
         snapshot_views(
-            memory_dir.parent,
+            root,
             f"memory: sanitized ({sanitized_files} file(s), "
             f"{secrets_removed} secret(s), {injections_removed} injection(s))",
         )
@@ -217,8 +229,8 @@ def _all_memory_files(memory_dir: Path) -> list[Path]:
     """Collect all .md files across memory layers."""
     files = []
     try:
-        context_path = resolve_view_path(_MEMORY_POLICY, memory_dir.parent, "context")
-        safe_context = safe_file_in_dir(memory_dir.parent, context_path)
+        context_path = resolve_view_path(_MEMORY_POLICY, context_root(memory_dir), "context")
+        safe_context = safe_file_in_dir(context_root(memory_dir), context_path)
         if safe_context is not None:
             files.append(safe_context)
     except MemoryPolicyError:

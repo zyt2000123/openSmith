@@ -7,6 +7,8 @@ import logging
 
 from common import config as common_config
 from engine.execution import run_memory_idle_tick
+from engine.memory.maintenance import MemoryMaintenanceService
+from engine.memory.projects import project_memory_dirs
 
 from .auto_task_service import AutoTaskService
 from .engine_runtime import build_memory_maintenance_services
@@ -25,8 +27,28 @@ def _build_service() -> AutoTaskService:
 
 async def run_memory_maintenance_tick() -> bool:
     """Retry due memory maintenance even when no new conversation arrives."""
+    def pending_projects():
+        return [
+            path for path in project_memory_dirs(common_config.PATHS.agent_dir)
+            if MemoryMaintenanceService.needs_idle_tick(path)
+        ]
+
+    due = await asyncio.to_thread(pending_projects)
+    if not due:
+        return True
     services = build_memory_maintenance_services()
-    return await run_memory_idle_tick(common_config.PATHS.agent_dir / "memory", services)
+    completed = True
+    try:
+        for memory_dir in due:
+            try:
+                if not await run_memory_idle_tick(memory_dir, services):
+                    completed = False
+            except Exception:
+                completed = False
+                log.exception("Project memory maintenance failed for %s", memory_dir.parent.name)
+    finally:
+        await services.close()
+    return completed
 
 
 async def run_scheduler_tick() -> int:

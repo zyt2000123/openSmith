@@ -179,8 +179,9 @@ async def _persist_runtime_learning(
     learning_signals: list[str] = []
     learner = None
     try:
+        from engine.memory.projects import context_root
         from engine.memory.user_learner import UserPreferenceLearner
-        learner = UserPreferenceLearner(state_dir)
+        learner = UserPreferenceLearner(context_root(state_dir / "memory"))
         learning_signals = await learner.observe(user_message, reply_text)
     except Exception:
         ok = False
@@ -659,7 +660,7 @@ async def _run_events_with_runtime(
     terminal_reason: str | None = None
     terminal_error: dict[str, object] | None = None
     drained = False
-    state_dir: Path | None = None
+    memory_root: Path | None = None
     memory_persist_failed = False
     execution_stage = "runtime_prepare"
     steering_inbox = STEERING_BROKER.open_run(run_id, runtime.session_id)
@@ -696,7 +697,7 @@ async def _run_events_with_runtime(
         s = await prepare_runtime(request, runtime, services)
         await boundary.bind_identity(s.identity.id)
         execution_stage = "agent_execution"
-        state_dir = s.state_dir
+        memory_root = s.memory_dir.parent
         if hasattr(s, "prompt_manifest"):
             await boundary.append_prompt_manifest(s.prompt_manifest)
         guard = FailureLoopGuard()
@@ -828,7 +829,7 @@ async def _run_events_with_runtime(
         if (
             drained
             and not request.ephemeral
-            and state_dir is not None
+            and memory_root is not None
             and terminal_status in {"completed", "incomplete", "failed"}
         ):
             effective_user_message = request.message
@@ -848,7 +849,7 @@ async def _run_events_with_runtime(
                 with generation_context(run_id=run_id, session_id=runtime.session_id):
                     memory_persist_failed = not await asyncio.wait_for(
                         _persist_runtime_learning(
-                            state_dir, effective_user_message, "".join(full_text), had_tools, services,
+                            memory_root, effective_user_message, "".join(full_text), had_tools, services,
                             terminal_status=terminal_status,
                             terminal_reason=terminal_reason,
                         ),
