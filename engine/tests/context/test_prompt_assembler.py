@@ -649,3 +649,16 @@ def test_prefix_cache_key_ignores_per_request_layers(tmp_path: Path) -> None:
     assert "tool_definitions" in stable_layers
     assert "durable_context" not in stable_layers
     assert "runtime_context" not in stable_layers
+
+
+@pytest.mark.usefixtures("_isolate_apppaths")
+def test_unavailable_checkout_never_falls_back_to_unassigned_memory(tmp_path: Path) -> None:
+    agent = _make_agent_dir(tmp_path)
+    (agent / "memory").mkdir()
+    (agent / "memory" / "durable.md").write_text("OLD_PROJECT_ONLY", encoding="utf-8")
+
+    prompt = PromptAssembler().assemble(
+        agent, FakeToolRegistry(), FakeSkillRegistry(), {}, working_dir=tmp_path / "gone",
+    )
+
+    assert "OLD_PROJECT_ONLY" not in prompt
