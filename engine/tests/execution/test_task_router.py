@@ -131,3 +131,29 @@ if __name__ == "__main__":
                 failures += 1
                 print(f"FAIL {name}: {e}")
     sys.exit(1 if failures else 0)
+
+
+def test_action_routes_ignore_explanations_and_negated_clauses():
+    catalog = IdentityCatalog.load(Path(__file__).resolve().parents[3] / "agents" / "identities")
+    for text in (
+        "TDD 是什么？", "What is TDD?", "解释一下测试驱动开发", "How does code review work?",
+        "不要做代码评审，帮我解释这段话", "Please don't do a code review",
+        "审阅一下这篇文章", "帮我评审一下这份周报", "不需要需求调研",
+    ):
+        assert route_task(text, catalog).pipeline_id is None, text
+    for text, pipeline in (
+        ("无需需求调研，请用 TDD 开发", "tdd-development"),
+        ("请帮我审阅这段代码", "code-review"),
+        ("Can you review this diff?", "code-review"),
+        ("请用 TDD 开发登录模块", "tdd-development"),
+    ):
+        assert route_task(text, catalog).pipeline_id == pipeline, text
+
+
+def test_explicit_skill_takes_priority_without_widening_the_session_identity():
+    catalog = IdentityCatalog.load(Path(__file__).resolve().parents[3] / "agents" / "identities")
+    route = route_task("用 TDD 写登录", catalog, forced_skill="teach")
+    assert route.pipeline_id is None and route.identity_id == "smith"
+    restricted = route_task("TDD", catalog, identity_id="coding", forced_skill="teach")
+    assert restricted.identity_id == "coding" and "teach" not in restricted.identity.enabled_skills
+    assert route_task("anything", catalog, forced_skill="grill-me").pipeline_id == "requirements-research"

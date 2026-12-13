@@ -35,6 +35,7 @@ from engine.identity import RouteDecision
 from engine.llm.port import LLMPort
 from engine.safety.tool_guard import ToolGuard
 from engine.skill.executor import execute_skill_events
+from engine.skill.loader import SkillBody
 from engine.skill.registry import SkillRegistry
 from engine.tool.registry import ToolRegistry
 
@@ -62,6 +63,23 @@ async def run_agent_stream(
     hook_registry: HookRegistry | None = None,
 ) -> AsyncGenerator[ExecutionEvent, None]:
     """Route to the selected execution implementation and yield events."""
+    skill = skill_registry.get(forced_skill) if forced_skill else None
+    if forced_skill:
+        allowed = route.identity.enabled_skills
+        reason = None
+        if forced_skill in disabled_skill_names:
+            reason = f"Skill '{forced_skill}' is disabled. Enable it in /skills."
+        elif allowed is not None and forced_skill not in allowed:
+            reason = f"Skill '{forced_skill}' is not allowed by identity '{route.identity_id}'."
+        elif skill is None:
+            reason = _missing_skill_message(skill_registry, forced_skill)
+        if reason:
+            yield ExecutionEvent(EventType.ROUTE_DECIDED, {"type": "skill", "skill": forced_skill})
+            yield ExecutionEvent(EventType.BLOCKED, {"skill": forced_skill, "reason": reason})
+            yield ExecutionEvent(EventType.TEXT_DELTA, {"text": reason})
+            yield ExecutionEvent(EventType.DONE, {})
+            return
+
     # Matt's user-facing `grill-me` is an entry wrapper around `grilling`.
     # In Agent-Smith it enters the full requirements chain rather than
     # bypassing it as a one-off forced skill invocation.
@@ -71,12 +89,12 @@ async def run_agent_stream(
         and route.pipeline_id == "requirements-research"
         and skill_chain is not None
     )
-    if forced_skill and not grill_me_chain_entry:
+    if forced_skill and skill is not None and not grill_me_chain_entry:
         async for event in _run_forced_skill_stream(
             llm,
             system_prompt,
             tool_registry,
-            skill_registry,
+            skill,
             user_message,
             forced_skill,
             tool_guard,
@@ -299,7 +317,7 @@ async def _run_forced_skill_stream(
     llm: LLMPort,
     system_prompt: str,
     tool_registry: ToolRegistry,
-    skill_registry: SkillRegistry,
+    skill: SkillBody,
     user_message: str,
     forced_skill: str,
     tool_guard: ToolGuard | None,
@@ -313,17 +331,6 @@ async def _run_forced_skill_stream(
         EventType.ROUTE_DECIDED,
         {"type": "skill", "skill": forced_skill},
     )
-
-    skill = skill_registry.get(forced_skill)
-    if skill is None:
-        message = _missing_skill_message(skill_registry, forced_skill)
-        yield ExecutionEvent(
-            EventType.BLOCKED,
-            {"skill": forced_skill, "reason": message},
-        )
-        yield ExecutionEvent(EventType.TEXT_DELTA, {"text": message})
-        yield ExecutionEvent(EventType.DONE, {})
-        return
 
     yield ExecutionEvent(EventType.SKILL_START, {"skill": forced_skill, "index": 0})
     messages = [
@@ -409,8 +416,8 @@ def _missing_skill_message(
         sorted(summary["name"] for summary in skill_registry.list_summaries())
     )
     if not available:
-        return f"Skill '{forced_skill}' not found. No skills are currently available."
-    return f"Skill '{forced_skill}' not found. Available skills: {available}"
+        return f"Skill '{forced_skill}' is not installed. No skills are currently available."
+    return f"Skill '{forced_skill}' is not installed. Available skills: {available}"
 
 
 __all__ = ("run_agent_stream",)

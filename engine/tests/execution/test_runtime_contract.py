@@ -2207,12 +2207,11 @@ def test_pending_user_input_restores_only_the_paused_chain_route(tmp_path: Path)
 
 
 def test_grill_me_entry_routes_to_requirements_chain_even_without_keyword(tmp_path: Path) -> None:
-    from engine.execution.orchestration.preparation import _route_grill_me_entry
+    from engine.execution.routing.task_router import route_task
 
     agents_dir = Path(__file__).resolve().parents[3] / "agents"
-    route = _route_grill_me_entry(
-        EngineRequest(message="a vague product idea", forced_skill="grill-me"),
-        IdentityCatalog.load(agents_dir / "identities"),
+    route = route_task(
+        "a vague product idea", IdentityCatalog.load(agents_dir / "identities"), forced_skill="grill-me"
     )
 
     assert route is not None

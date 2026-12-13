@@ -217,21 +217,6 @@ def _route_pending_user_input(
     return RouteDecision(identity, route.id, route.pipeline, score=1_000)
 
 
-def _route_grill_me_entry(
-    request: EngineRequest,
-    catalog: IdentityCatalog,
-) -> RouteDecision | None:
-    """Map the user-visible Matt wrapper to its composed requirements chain."""
-    if request.forced_skill != "grill-me":
-        return None
-    for identity in catalog.identities:
-        for route in identity.routes:
-            if route.id == "requirements-research" and route.pipeline == "requirements-research":
-                return RouteDecision(identity, route.id, route.pipeline, score=1_000)
-    logger.warning("grill-me entry requested but no requirements-research route is configured")
-    return None
-
-
 async def _load_global_sandbox_config(runtime: RuntimeContext) -> SandboxProfileConfig:
     """Load user-level ``sandbox:`` config exclusively from ``~/.agent-smith/config.yaml``.
 
@@ -297,7 +282,10 @@ async def prepare_runtime(
     # Pipelines require a declared, high-confidence intent. A hidden LLM
     # classifier on each keyword miss slowed direct-ReAct turns and could
     # incorrectly start a multi-step workflow.
-    route = route_task(request.message, catalog)
+    route = route_task(
+        request.message, catalog, forced_skill=request.forced_skill,
+        identity_id=request.identity_id if request.forced_skill else None,
+    )
     state_dir = _identity_state_dir(runtime)
     requested_working_dir = request.working_dir or runtime.default_working_dir
     if requested_working_dir is None:
@@ -305,19 +293,9 @@ async def prepare_runtime(
     working_dir = Path(requested_working_dir).expanduser().resolve()
     if not working_dir.is_dir():
         raise ValueError(f"working directory does not exist: {working_dir}")
-    grill_me_route = _route_grill_me_entry(request, catalog)
-    if grill_me_route is not None:
-        route = grill_me_route
-    else:
-        pending_route = _route_pending_user_input(
-            request,
-            runtime,
-            catalog,
-            state_dir,
-            working_dir,
-        )
-        if pending_route is not None:
-            route = pending_route
+    pending_route = _route_pending_user_input(request, runtime, catalog, state_dir, working_dir)
+    if pending_route is not None:
+        route = pending_route
     if route.pipeline_id is None:
         route = RouteDecision(react_identity, "direct", None)
     if (

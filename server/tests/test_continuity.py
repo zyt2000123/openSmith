@@ -400,3 +400,26 @@ async def test_newer_turn_while_resuming_prevents_commit(case):
     done = await terminal(stream)
     assert done["status"] == "failed"
     assert await case.answers() == ["useful partial"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,disabled,identity,reason",
+    [
+        ("teach", True, "smith", "disabled"),
+        ("grill-me", True, "smith", "disabled"),
+        ("teach", False, "coding", "not allowed"),
+        ("no-such-toolkit", False, "smith", "not installed"),
+    ],
+)
+async def test_explain_unavailable_explicit_skill(case, isolated, name, disabled, identity, reason):
+    from engine.skill.settings import set_skill_enabled
+
+    if disabled:
+        set_skill_enabled(isolated.agent_dir, name, enabled=False)
+    stream = await case.svc.prepare_stream_message(
+        case.agent, case.sid, "TDD", skill_name=name, identity_id=identity, working_dir=str(case.root)
+    )
+    done = await terminal(stream)
+    assert done["status"] == "incomplete"
+    assert reason in (await case.answers())[-1].lower()
