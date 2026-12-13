@@ -1,0 +1,354 @@
+"""Offline acceptance tests across the application, engine, disk, and database."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
+
+from app.infrastructure.auth import get_local_token
+from app.infrastructure.database import get_app_db
+from app.infrastructure.repositories.agent_profile_repo import AgentProfileRepo
+from app.infrastructure.repositories.session_repo import SessionRepo
+from app.main import app
+from app.services.engine_runtime import build_engine_runtime
+from app.services.session_service import SessionService
+from common import config
+from common.database import close_db
+from engine.execution import EngineRequest, RunStateStore, RunStatus
+from engine.execution.orchestration.preparation import prepare_runtime
+from engine.llm.contracts import ChatResponse, LLMResponseError
+from engine.llm.model_config import LLMUsage, resolve_llm_config
+from engine.tool.interface import ToolCall
+from engine.tool.registry import ToolRegistry
+from engine.tool.snapshot import use_snapshot_context
+
+
+class OfflineModel:
+    provider = "openai"
+    model = "local-fake"
+    rate_limited = False
+
+    async def chat(self, *args, **kwargs):
+        if self.rate_limited:
+            raise LLMResponseError("LLM request failed (HTTP 429)")
+        return ChatResponse(text="replacement answer")
+
+    async def close(self):
+        pass
+
+    def get_for_config(self, configured, *, usage):
+        return self
+
+
+@dataclass
+class Case:
+    client: AsyncClient
+    sid: str
+    agent: str
+    store: RunStateStore
+    messages: SessionRepo
+    svc: SessionService
+    model: OfflineModel
+    root: Path
+
+    async def partial_run(self, notes: int = 0, run_id: str | None = None) -> str:
+        first = await self.messages.add_message(
+            self.sid, "user", "Summarize the change"
+        )
+        run_id = run_id or uuid4().hex
+        self.store.create(
+            run_id,
+            agent_id=self.agent,
+            session_id=self.sid,
+            message_id=first["id"],
+            identity_id="smith",
+            working_dir=str(self.root),
+        )
+        self.store.transition(run_id, RunStatus.RUNNING)
+        self.store.transition(run_id, RunStatus.INCOMPLETE, reason="interrupted")
+        for index in range(notes):
+            await self.messages.add_message(
+                self.sid,
+                "user",
+                f"note {index}",
+                kind="steering",
+                parent_message_id=first["id"],
+            )
+        await self.messages.add_message(self.sid, "assistant", "useful partial")
+        return run_id
+
+    async def answers(self) -> list[str]:
+        rows = await self.messages.get_messages(self.sid)
+        return [row["content"] for row in rows if row["role"] == "assistant"]
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def isolated(tmp_path, monkeypatch):
+    paths = config.PATHS
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in (
+        "AGENT_SMITH_RECORD_LLM",
+        "AGENT_SMITH_E2E",
+        "AGENT_SMITH_PROJECT_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "MODEL": "env-demo",
+        "PROVIDER": "openai",
+        "API_KEY": "test-placeholder-only",
+        "BASE_URL": "https://model.test/v1",
+    }.items():
+        monkeypatch.setenv("AGENTSMITH_LLM_" + name, value)
+    try:
+        yield paths
+    finally:
+        await close_db()
+
+
+@pytest_asyncio.fixture
+async def client(isolated):
+    headers = {"Authorization": "Bearer " + get_local_token()}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=headers
+    ) as http:
+        yield http
+
+
+@pytest_asyncio.fixture
+async def case(client, isolated, tmp_path, monkeypatch):
+    response = await client.post(
+        "/api/agent/sessions", json={"title": "Iteration check"}
+    )
+    assert response.status_code == 201
+    sid = response.json()["id"]
+    agent = response.json()["agent_id"]
+    repo = SessionRepo()
+    store = RunStateStore(isolated.agent_dir)
+    svc = SessionService(repo, AgentProfileRepo(), run_state_store=store)
+    model = OfflineModel()
+
+    async def local_runtime(*args):
+        return build_engine_runtime(
+            agent, "Smith", session_id=sid, llm_client_manager=model
+        )
+
+    monkeypatch.setattr(svc, "_build_runtime", local_runtime)
+    project = tmp_path / "project"
+    project.mkdir()
+    return Case(client, sid, agent, store, repo, svc, model, project)
+
+
+async def terminal(stream):
+    events = [event async for event in stream]
+    assert events[-1]["event"] == "done"
+    return json.loads(events[-1]["data"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existed,manual", [(True, False), (True, True), (False, True)])
+async def test_undo_respects_later_edits(case, existed, manual):
+    path = case.root / "notes.md"
+    if existed:
+        path.write_text("original")
+    registry = ToolRegistry()
+
+    async def write_note(path: str, content: str) -> str:
+        target = Path(path)
+        assert target.resolve().parent == case.root.resolve()
+        target.write_text(content)
+        return "ok"
+
+    registry.register(
+        "write_file",
+        "Write a disposable note",
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+        write_note,
+        is_write_tool=True,
+        side_effect="write",
+        path_args=("path",),
+    )
+    with use_snapshot_context(case.sid, "demo"):
+        result = await registry.execute(
+            ToolCall(
+                id="demo-write",
+                name="write_file",
+                arguments={"path": str(path), "content": "from Smith"},
+            )
+        )
+    assert not result.is_error and path.read_text() == "from Smith"
+    if manual:
+        path.write_text("my later revision")
+    response = await case.client.post(f"/api/agent/sessions/{case.sid}/rewind", json={})
+    assert response.status_code == 200
+    if manual:
+        assert response.json()["conflict_files"] == [str(path.resolve())]
+    assert path.exists() and path.read_text() == (
+        "my later revision" if manual else "original"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "rate_limit", "database_failure"])
+async def test_resume_preserves_useful_content_on_failure(case, mode):
+    run_id = await case.partial_run()
+    case.model.rate_limited = mode == "rate_limit"
+    if mode == "database_failure":
+        db = await get_app_db()
+        # Both replacement strategies must survive a rollback.
+        for action in ("INSERT", "UPDATE"):
+            await db.execute(f"""
+                CREATE TRIGGER fail_replacement_{action} BEFORE {action} ON messages
+                WHEN NEW.role='assistant' AND NEW.content='replacement answer'
+                BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END
+            """)
+        await db.commit()
+    result = await terminal(await case.svc.prepare_resume_run(case.agent, run_id))
+    if mode == "success":
+        assert result["status"] == "completed"
+        assert await case.answers() == ["replacement answer"]
+    else:
+        assert result["status"] == "failed"
+        assert "useful partial" in await case.answers()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notes", [18, 19, 20])
+async def test_new_user_turn_always_prevents_old_resume(case, notes):
+    run_id = await case.partial_run(notes)
+    await case.messages.add_message(case.sid, "user", "a newer turn")
+    try:
+        stream = await case.svc.prepare_resume_run(case.agent, run_id)
+    except HTTPException as exc:
+        assert exc.status_code == 409
+    else:
+        await stream.aclose()
+        pytest.fail("A newer ordinary turn was overlooked")
+
+
+@pytest.mark.asyncio
+async def test_environment_only_boot(client):
+    engine = resolve_llm_config(usage=LLMUsage.INTERACTIVE)
+    assert all(engine.get(k) for k in ("api_key", "model", "base_url"))
+    response = await client.get("/api/config/llm")
+    assert response.status_code == 200
+    assert "test-placeholder-only" not in response.text
+    assert response.json()["configured"] is True
+    assert response.json()["effective"]["model"] == "env-demo"
+    assert response.json()["effective"]["sources"]["api_key"] == "environment"
+    for path in config.PATHS.data_dir.rglob("*.yaml"):
+        assert "test-placeholder-only" not in path.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", ["解释事件循环", "TDD 是什么？"])
+async def test_explicit_teaching_stays_available(case, question):
+    stream = await case.svc.prepare_stream_message(
+        case.agent, case.sid, question, skill_name="teach", working_dir=str(case.root)
+    )
+    result = await terminal(stream)
+    assert result["status"] == "completed", await case.answers()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        ("请用 TDD 开发登录模块", "tdd-development"),
+        ("TDD 是什么？", None),
+        ("不要做代码评审，帮我解释这段话", None),
+        ("请帮我审阅这篇文章", None),
+    ],
+)
+async def test_trigger_requires_action_intent(case, question, expected):
+    runtime, services = build_engine_runtime(
+        case.agent, "Smith", session_id=case.sid, llm_client_manager=case.model
+    )
+    try:
+        setup = await prepare_runtime(
+            EngineRequest(message=question, working_dir=str(case.root)),
+            runtime,
+            services,
+        )
+        assert setup.route.pipeline_id == expected
+    finally:
+        await services.close()
+
+
+@pytest.mark.asyncio
+async def test_unassigned_legacy_project_memory_is_not_assumed_to_belong_to_b(
+    case, isolated
+):
+    # An old, unassigned durable view must stay on disk but out of new projects.
+    memory = isolated.agent_dir / "memory"
+    memory.mkdir(exist_ok=True)
+    (memory / "durable.md").write_text(
+        "# Durable Project Memory\n\n## Verified Outcomes\n- ALPHA_ONLY uses pnpm.\n"
+    )
+    (isolated.agent_dir / "context.md").write_text(
+        "# Smith Context\n\n## Confirmed Preferences\n- SHARED_PREF brief answers.\n"
+    )
+    b = case.root / "beta"
+    (b / ".smith").mkdir(parents=True)
+    (b / ".smith/SMITH.md").write_text("RULE_BETA")
+    runtime, services = build_engine_runtime(
+        case.agent, "Smith", session_id=case.sid, llm_client_manager=case.model
+    )
+    try:
+        setup = await prepare_runtime(
+            EngineRequest(message="Which package manager?", working_dir=str(b)),
+            runtime,
+            services,
+        )
+        assert (
+            "RULE_BETA" in setup.system_prompt and "SHARED_PREF" in setup.system_prompt
+        )
+        leaked = "ALPHA_ONLY" in setup.system_prompt
+        assert not leaked, "Unassigned project A memory appeared in the prompt for B"
+    finally:
+        await services.close()
+
+    assert "ALPHA_ONLY" in (memory / "durable.md").read_text()
+
+
+@pytest.mark.asyncio
+async def test_recovery_is_project_local_and_checks_for_newer_turns(case):
+    (case.root / ".git").mkdir()
+    subdir = case.root / "src"
+    subdir.mkdir()
+    other = case.root.parent / "other"
+    other.mkdir()
+    run_id = await case.partial_run()
+    url = "/api/agent/continuity"
+    response = await case.client.get(url, params={"working_dir": str(subdir)})
+    assert response.status_code == 200
+    (item,) = response.json()
+    assert item["run_id"] == run_id
+    assert item["resumable"] is True
+    assert item["verification"] == "unknown"
+    assert (await case.client.get(url, params={"working_dir": str(other)})).json() == []
+    short = await case.client.get(f"/api/agent/runs/{run_id[:10]}")
+    assert short.json()["run_id"] == run_id
+    await case.messages.add_message(case.sid, "user", "a newer turn")
+    current = await case.client.get(url, params={"working_dir": str(case.root)})
+    assert current.json()[0]["resumable"] is False
+    assert "newer" in current.json()[0]["resume_blocked"].lower()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_run_prefix_is_ambiguous(case):
+    for suffix in ("1", "2"):
+        await case.partial_run(run_id="cafebabeee" + suffix * 22)
+    response = await case.client.get("/api/agent/runs/cafebabeee")
+    assert response.status_code == 409
+    assert "ambiguous" in response.json()["detail"].lower()

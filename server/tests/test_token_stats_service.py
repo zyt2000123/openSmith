@@ -1612,3 +1612,36 @@ async def test_schema_upgrade_adds_the_turn_index_to_a_populated_database() -> N
     await app_schema.ensure_schema(db)
     assert len(await db.execute_fetchall("SELECT id FROM messages")) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_estimates_use_bounded_batches_and_are_idempotent(tmp_path: Path):
+    db = await aiosqlite.connect(":memory:")
+    db.row_factory = aiosqlite.Row
+    await app_schema.ensure_schema(db)
+    await db.execute("INSERT INTO agent_profiles (id, name, role) VALUES ('a', 'Smith', 'assistant')")
+    await db.execute("INSERT INTO sessions (id, agent_id) VALUES ('s', 'a')")
+    await db.executemany(
+        "INSERT INTO messages (id, session_id, role, content) VALUES (?, 's', 'user', 'hello')",
+        [(str(i),) for i in range(300)],
+    )
+    await db.commit()
+    batches = []
+
+    class ObservedConnection:
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+        async def executemany(self, sql, values):
+            rows = list(values)
+            batches.append(len(rows))
+            return await db.executemany(sql, rows)
+
+    async def provider():
+        return ObservedConnection()
+
+    service = TokenStatsService(provider, trace_root=tmp_path)
+    assert await service.sync_from_traces() == 300
+    assert await service.sync_from_traces() == 0
+    assert sum(batches) == 300
+    assert 1 < max(batches) <= 128
