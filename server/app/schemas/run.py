@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, StrictBool
 
 
@@ -26,3 +28,41 @@ class RunStateOut(BaseModel):
     approval_tool: str | None = None
     approval_level: str | None = None
     approval_reason: str | None = None
+    resume_blocked: str | None = None
+
+
+class ResumeRequest(BaseModel):
+    working_dir: str = Field(min_length=1, max_length=4096)
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+class ProjectRunOut(BaseModel):
+    run_id: str
+    session_id: str
+    title: str
+    status: str
+    updated_at: str
+    reason: str | None
+    resumable: bool
+    resume_blocked: str | None
+    file_count: int
+    edited_count: int
+    conflict_count: int
+    unavailable_count: int
+    verification: Literal["unknown", "passed", "failed"]
+    test_runner: str | None
+    test_exit_code: int | None
+
+
+class FileChangeOut(BaseModel):
+    path: str
+    existed: bool
+    status: Literal["ready", "conflict", "failed", "legacy"]
+    edited: bool
+    reason: str
+    diff: str
+
+
+class RunChangesOut(BaseModel):
+    run_id: str
+    files: list[FileChangeOut]

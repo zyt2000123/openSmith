@@ -2,15 +2,51 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from fastapi import HTTPException
 
-from engine.execution import RunStateError, RunStateStore, RunStateTransitionError
+from engine.execution import RunState, RunStateError, RunStateStore, RunStateTransitionError
 from engine.safety.approval import APPROVAL_BROKER
 
 from ..schemas.run import RunStateOut
 
 logger = logging.getLogger(__name__)
+
+
+def is_short_id(run_id: str) -> bool:
+    return bool(re.fullmatch("[0-9a-f]{8,31}", run_id))
+
+
+async def owned_run(store: RunStateStore | None, agent_id: str, run_id: str) -> RunState:
+    """Resolve only unambiguous IDs belonging to this agent. Never guess."""
+    if store is None:
+        raise HTTPException(503, "Run state is temporarily unavailable")
+
+    def find() -> RunState | None:
+        exact = store.get(run_id)
+        if exact is not None and exact.agent_id == agent_id:
+            return exact
+        if not is_short_id(run_id):
+            return None
+        matches = [
+            item for item in store.list_states()
+            if item.agent_id == agent_id and item.run_id.startswith(run_id)
+        ]
+        if len(matches) > 1:
+            raise HTTPException(409, "Ambiguous run prefix. Select a task in /runs or use a longer ID.")
+        return matches[0] if matches else None
+
+    try:
+        state = await asyncio.to_thread(find)
+    except ValueError as exc:
+        raise HTTPException(404, "Run not found") from exc
+    except RunStateError as exc:
+        logger.warning("unable to read run state", exc_info=True)
+        raise HTTPException(503, "Run state is temporarily unavailable") from exc
+    if state is None:
+        raise HTTPException(404, "Run not found or expired. Check /runs for retained tasks.")
+    return state
 
 
 class RunStateService:
@@ -20,19 +56,7 @@ class RunStateService:
         self.store = store
 
     async def get_run(self, agent_id: str, run_id: str) -> RunStateOut:
-        store = self.store
-        try:
-            state = await asyncio.to_thread(store.get, run_id)
-        except ValueError:
-            raise HTTPException(404, "Run not found")
-        except RunStateError:
-            logger.warning("unable to read run state (run=%s)", run_id, exc_info=True)
-            raise HTTPException(503, "Run state is temporarily unavailable")
-
-        # The API is local-token authenticated, but still enforce the owning
-        # agent boundary so a future multi-agent server cannot leak state.
-        if state is None or state.agent_id != agent_id:
-            raise HTTPException(404, "Run not found")
+        state = await owned_run(self.store, agent_id, run_id)
         return RunStateOut(**state.to_dict())
 
     async def resolve_approval(
@@ -71,7 +95,7 @@ class RunStateService:
                 approval_id,
                 approved=approved,
             )
-        except (RunStateError, RunStateTransitionError) as exc:
+        except (RunStateError, RunStateTransitionError):
             # The engine has already been unblocked by broker.resolve above, so
             # the tool will run; the store write failing must not surface as a
             # rejection to the user.  The engine's own TOOL_CALL_RESULT projection

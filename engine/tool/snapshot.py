@@ -128,7 +128,7 @@ class FileSnapshot:
         snap.rewind_run(run_id)              # restore/delete all files touched by a run
     """
 
-    def __init__(self, session_id: str = "default"):
+    def __init__(self, session_id: str = "default", *, create: bool = True):
         session_id = _safe_session_id(session_id)
         self.session_id = session_id
         self._lock = threading.RLock()
@@ -137,7 +137,8 @@ class FileSnapshot:
             self._backup_dir = DATA_DIR / "snapshots" / session_id
         except Exception:
             self._backup_dir = Path.home() / ".agent-smith" / "snapshots" / session_id
-        self._backup_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._backup_dir.mkdir(parents=True, exist_ok=True)
         # Sibling manifest file (kept outside ``_backup_dir`` so backup-dir
         # file counts remain strictly equal to backup artifacts).
         self._manifest_path = self._backup_dir.parent / f"{session_id}.manifest.json"
@@ -348,6 +349,23 @@ class FileSnapshot:
                 return cp, [inspect_file(f, self._backup_dir, later) for f in cp.files.values()]
             later.update(cp.files)
         return None, []
+
+    def describe_changes(self, run_id: str, *, include_diff: bool = False) -> list[dict[str, Any]]:
+        """Return original-to-current evidence. Never issue an undo token here."""
+        with self._lock:
+            _, plans = self._plan(run_id)
+            return [
+                {
+                    "path": plan.entry.path,
+                    "existed": plan.entry.existed,
+                    "status": plan.status,
+                    "edited": bool(plan.current and plan.entry.post_sha256
+                                   and plan.entry.post_sha256 != plan.current),
+                    "reason": plan.reason,
+                    "diff": plan.preview(include_diff=include_diff and i < 20, forward=True)["diff"],
+                }
+                for i, plan in enumerate(plans)
+            ]
 
     def preview_run(self, run_id: str | None = None, *, include_diff: bool = True) -> dict[str, Any]:
         """Inspect without consuming backups, granting approval, or changing files."""

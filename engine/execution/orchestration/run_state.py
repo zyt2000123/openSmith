@@ -21,6 +21,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from common.paths import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE
+from common.projects import project_root
+from engine.tool.verification import validated_test_result
 from engine.execution.events import EventType, ExecutionEvent
 
 logger = logging.getLogger(__name__)
@@ -163,6 +165,9 @@ class RunState:
     identity_id: str | None = None
     working_dir: str | None = None
     forced_skill: str | None = None
+    project: str | None = None
+    resolved_dir: str | None = None
+    test_result: dict | None = None
     status: RunStatus = RunStatus.QUEUED
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
@@ -178,6 +183,21 @@ class RunState:
     approval_tool: str | None = None
     approval_level: str | None = None
     approval_reason: str | None = None
+
+    def observe_tool_result(self, data: dict | None) -> None:
+        if not data or data.get("preflight") or data.get("blocked"):
+            return
+        if data.get("side_effect_status") in ("completed", "unknown"):
+            # Later writes and opaque commands invalidate the previous result.
+            self.test_result = None
+        if data.get("name") != "shell":
+            return
+        metadata = data.get("metadata")
+        raw = metadata.get("test_result") if isinstance(metadata, dict) else None
+        if isinstance(raw, dict):
+            result = validated_test_result({**raw, "result_hash": data.get("result_hash")})
+            if result and not data.get("timed_out") and bool(data.get("error")) == (result["exit_code"] != 0):
+                self.test_result = result
 
     def transition(
         self,
@@ -255,6 +275,9 @@ class RunState:
             "message_id": self.message_id,
             "identity_id": self.identity_id,
             "working_dir": self.working_dir,
+            "project": self.project,
+            "resolved_dir": self.resolved_dir,
+            "test_result": self.test_result,
             "forced_skill": self.forced_skill,
             "status": self.status.value,
             "created_at": self.created_at,
@@ -310,6 +333,9 @@ class RunState:
             message_id=_bounded_text(data.get("message_id")),
             identity_id=_bounded_text(data.get("identity_id")),
             working_dir=_bounded_text(data.get("working_dir"), limit=1024),
+            project=_bounded_text(data.get("project"), limit=4096),
+            resolved_dir=_bounded_text(data.get("resolved_dir"), limit=4096),
+            test_result=validated_test_result(data.get("test_result")),
             forced_skill=_bounded_text(data.get("forced_skill")),
             status=status,
             created_at=str(data.get("created_at") or _now()),
@@ -452,6 +478,14 @@ class RunStateStore:
                 working_dir=_bounded_text(working_dir, limit=1024),
                 forced_skill=_bounded_text(forced_skill),
             )
+            if state.working_dir:
+                try:
+                    launch_dir = Path(state.working_dir).expanduser().resolve(strict=True)
+                    state.project = str(project_root(launch_dir))
+                    state.resolved_dir = str(launch_dir)
+                except (OSError, RuntimeError, ValueError):
+                    # Runtime preparation reports invalid working directories.
+                    pass
             self.save(state)
             return state
 
@@ -575,6 +609,7 @@ class RunStateStore:
         approved: bool,
         event_type: str | None = None,
         reason: str | None = None,
+        tool_result: dict | None = None,
     ) -> RunState:
         """Atomically resolve a pending approval only when still waiting.
 
@@ -588,9 +623,18 @@ class RunStateStore:
         with self._lock:
             state = self._require(run_id)
             if state.status is not RunStatus.WAITING_APPROVAL:
+                # The HTTP acknowledgement can win the race. The actual
+                # command result still belongs to this run, exactly once.
+                if state.status is RunStatus.RUNNING and approved and tool_result:
+                    before = state.test_result
+                    state.observe_tool_result(tool_result)
+                    if before != state.test_result:
+                        self.save(state)
                 return state
             if state.approval_id != approval_id:
                 return state
+            if approved:
+                state.observe_tool_result(tool_result)
             state.approval_id = None
             state.approval_tool = None
             state.approval_level = None
@@ -821,9 +865,11 @@ class RunStateStore:
         remove_tool_id: str | None = None,
         clear_skill: bool = False,
         clear_tool: bool = False,
+        tool_result: dict | None = None,
     ) -> RunState:
         with self._lock:
             state = self._require(run_id)
+            state.observe_tool_result(tool_result)
             state.record_event(
                 event_type,
                 current_skill=current_skill,
@@ -911,6 +957,7 @@ def project_execution_event(
                     approved=True,
                     event_type=event_type,
                     reason="approval_granted",
+                    tool_result=event.data,
                 )
                 # resolve_approval_if_waiting records the event and clears the
                 # pending approval atomically, so returning here keeps one source
@@ -928,6 +975,7 @@ def project_execution_event(
                     reason=f"approval_{approval_outcome}",
                 )
                 return
+            kwargs["tool_result"] = event.data
             if event.data.get("id") is not None:
                 kwargs["remove_tool_id"] = event.data.get("id")
             else:

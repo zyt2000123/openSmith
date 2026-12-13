@@ -29,7 +29,7 @@ from ..schemas.session import (
 )
 from ..schemas.memory import MemoryMaintenanceOut
 from ..schemas.project_instruction import ProjectInstructionInit, ProjectInstructionOut
-from ..schemas.run import ApprovalDecision, RunStateOut
+from ..schemas.run import ApprovalDecision, ProjectRunOut, ResumeRequest, RunChangesOut, RunStateOut
 from ..schemas.skill import SkillEnabledUpdate, SkillSummaryOut
 from ..schemas.mcp import McpServerOut
 from ..schemas.observability import AgentHealthOut, RunDiagnosisOut, RunImprovementProposalOut, RunIncidentOut, RunSummaryOut, RunTraceEventOut
@@ -307,20 +307,43 @@ async def get_run_improvement_proposal(
     return await svc.get_run_improvement_proposal(run_id)
 
 
+@router.get("/continuity", response_model=list[ProjectRunOut])
+async def project_runs(
+    working_dir: str = Query(min_length=1, max_length=4096),
+    session_id: str | None = Query(default=None, min_length=1, max_length=128),
+    limit: int = Query(default=10, ge=1, le=50),
+    svc: AgentService = Depends(get_agent_service),
+):
+    return await svc.project_runs(working_dir, session_id, limit)
+
+
+@router.get("/runs/{run_id}/changes", response_model=RunChangesOut)
+async def run_changes(
+    run_id: str,
+    working_dir: str = Query(min_length=1, max_length=4096),
+    svc: AgentService = Depends(get_agent_service),
+):
+    return await svc.run_changes(run_id, working_dir)
+
+
 @router.get("/runs/{run_id}", response_model=RunStateOut)
 async def get_run(
     run_id: str,
+    working_dir: str | None = Query(default=None, min_length=1, max_length=4096),
     svc: AgentService = Depends(get_agent_service),
 ):
-    return await svc.get_run(run_id)
+    if working_dir is None:
+        return await svc.get_run(run_id)
+    return await svc.get_run(run_id, working_dir=working_dir)
 
 
 @router.post("/runs/{run_id}/resume")
 async def resume_run(
     run_id: str,
+    body: ResumeRequest | None = None,
     svc: AgentService = Depends(get_agent_service),
 ):
-    stream = await svc.prepare_resume_run(run_id)
+    stream = await svc.prepare_resume_run(run_id, **(body.model_dump() if body else {}))
     return EventSourceResponse(stream, ping=15)
 
 

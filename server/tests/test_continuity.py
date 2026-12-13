@@ -562,3 +562,134 @@ async def test_idle_tick_only_retries_scoped_stores(case, isolated, monkeypatch)
     monkeypatch.setattr(scheduler, "build_memory_maintenance_services", OfflineModel)
     assert not await scheduler.run_memory_maintenance_tick()
     assert set(visited) == set(stores[:2])
+
+
+@pytest.mark.asyncio
+async def test_discovery_does_not_run_tools_and_resume_is_bound_to_project_and_session(
+    case, isolated
+):
+    (case.root / ".git").mkdir()
+    run_id = await case.partial_run()
+    other = case.root.parent / "other"
+    other.mkdir()
+    original = case.store.get(run_id).to_dict()
+    snapshots = isolated.data_dir / "snapshots" / case.sid
+    assert not snapshots.exists()
+    found = await case.client.get(
+        "/api/agent/continuity", params={"working_dir": str(case.root)}
+    )
+    assert found.json()[0]["title"] == "Summarize the change"
+    assert found.json()[0]["file_count"] == 0
+    assert not snapshots.exists()
+    assert not hasattr(case.model, "prompt")
+    assert case.store.get(run_id).to_dict() == original
+    route = f"/api/agent/runs/{run_id[:10]}"
+    for url in (route, f"{route}/changes"):
+        assert (
+            await case.client.get(url, params={"working_dir": str(other)})
+        ).status_code == 409
+    for cwd, session in [(case.root, "other-session"), (other, case.sid)]:
+        rejected = await case.client.post(
+            f"{route}/resume", json={"working_dir": str(cwd), "session_id": session}
+        )
+        assert rejected.status_code == 409
+    assert case.store.get(run_id).to_dict() == original
+    assert await case.answers() == ["useful partial"]
+    assert (
+        await case.client.get(
+            "/api/agent/continuity",
+            params={"working_dir": str(case.root), "session_id": "other-session"},
+        )
+    ).json() == []
+    missing = await case.client.get(
+        "/api/agent/runs/deadbeef00", params={"working_dir": str(case.root)}
+    )
+    assert missing.status_code == 404
+    assert "expired" in missing.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_structured_results_and_unverified_followup_edits(case):
+    from engine.tool.snapshot import get_snapshot
+
+    run_id = await case.partial_run()
+    path = case.root / "notice.md"
+    path.write_text("before\n")
+    snapshot = get_snapshot(case.sid)
+    snapshot.track(str(path), run_id=run_id)
+    path.write_text("from Smith\n")
+    snapshot.record_written(str(path), run_id=run_id)
+    query = {"working_dir": str(case.root)}
+    url = "/api/agent/continuity"
+    for code, expected in [(0, "passed"), (1, "failed")]:
+        state = case.store.get(run_id)
+        state.test_result = {
+            "runner": "pytest",
+            "exit_code": code,
+            "result_hash": "a" * 64,
+        }
+        case.store.save(state)
+        (record,) = (await case.client.get(url, params=query)).json()
+        assert record["file_count"] == 1 and record["conflict_count"] == 0
+        assert record["verification"] == expected
+        assert record["test_runner"] == "pytest"
+    changes = await case.client.get(
+        f"/api/agent/runs/{run_id[:10]}/changes", params=query
+    )
+    assert changes.status_code == 200
+    assert "preview_token" not in changes.text
+    assert "+from Smith" in changes.json()["files"][0]["diff"]
+    assert path.read_text() == "from Smith\n"
+    path.write_text("manual changes")
+    (record,) = (await case.client.get(url, params=query)).json()
+    assert record["conflict_count"] == 1 and record["edited_count"] == 1
+    assert record["verification"] == "unknown"
+    assert path.read_text() == "manual changes"
+
+
+@pytest.mark.asyncio
+async def test_moved_launch_directory_cannot_retarget_recovery(case):
+    repo = case.root
+    (repo / ".git").mkdir()
+    case.root = repo / "src"
+    case.root.mkdir()
+    run_id = await case.partial_run()
+    case.root.rename(repo / "renamed")
+    case.root.symlink_to(repo / "renamed", target_is_directory=True)
+    (row,) = (
+        await case.client.get(
+            "/api/agent/continuity", params={"working_dir": str(repo)}
+        )
+    ).json()
+    assert not row["resumable"]
+    assert "directory" in row["resume_blocked"].lower()
+    with pytest.raises(HTTPException, match="directory"):
+        await case.svc.prepare_resume_run(case.agent, run_id)
+    assert await case.answers() == ["useful partial"]
+
+
+@pytest.mark.asyncio
+async def test_bare_lookup_shows_completed_without_reopening_and_scopes_prefix_to_owner(
+    case,
+):
+    rid = await case.partial_run()
+    case.store.resume(rid)
+    case.store.transition(rid, RunStatus.COMPLETED)
+    case.store.create(
+        rid[:10] + "0" * 22,
+        agent_id="another",
+        session_id=case.sid,
+        working_dir=str(case.root),
+    )
+    query = {"working_dir": str(case.root)}
+    (row,) = (await case.client.get("/api/agent/continuity", params=query)).json()
+    assert row["run_id"] == rid and not row["resumable"]
+    assert "completed" in row["resume_blocked"]
+    assert (await case.client.get(f"/api/agent/runs/{rid[:10]}")).json()[
+        "run_id"
+    ] == rid
+    restored = await case.client.post(
+        f"/api/agent/runs/{rid[:10]}/resume", json={**query, "session_id": case.sid}
+    )
+    assert restored.status_code == 409
+    assert await case.answers() == ["useful partial"]

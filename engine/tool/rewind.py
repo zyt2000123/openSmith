@@ -46,15 +46,18 @@ class FilePlan:
     backup: Path | None = None
     original: str = ""
 
-    def preview(self, *, include_diff: bool) -> dict:
+    def preview(self, *, include_diff: bool, forward: bool = False) -> dict:
         diff = ""
         if include_diff and self.current:
             try:
                 before = _lines(Path(self.entry.path))
                 after = _lines(self.backup) if self.backup else []
+                source, target = "current", "restored" if self.backup else "/dev/null"
+                if forward:
+                    before, after = after, before
+                    source, target = ("original" if self.backup else "/dev/null"), "current"
                 lines = difflib.unified_diff(
-                    before, after, fromfile="current", tofile="restored" if self.backup else "/dev/null",
-                    n=2, lineterm="",
+                    before, after, fromfile=source, tofile=target, n=2, lineterm="",
                 )
                 diff = "\n".join(lines)
                 if len(diff) > _MAX_DIFF_CHARS:

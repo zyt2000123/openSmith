@@ -25,6 +25,7 @@ from .orchestration.lifecycle import (
     run_stream_with_runtime,
 )
 from .orchestration.run_state import (
+    RunState,
     RunStateError,
     RunStateStore,
     RunStateTransitionError,
@@ -49,6 +50,7 @@ __all__ = (
     "ExecutionEvent",
     "HookManager",
     "HookType",
+    "RunState",
     "RunStateError",
     "RunStateStore",
     "RunStateTransitionError",

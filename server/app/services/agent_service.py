@@ -19,7 +19,7 @@ from ..schemas.mcp import McpServerOut
 from .auto_task_service import AutoTaskService
 from .agent_profile_service import AgentProfileService
 from .project_instruction_service import ProjectInstructionService
-from .run_state_service import RunStateService
+from .run_state_service import RunStateService, is_short_id
 from .session_service import SessionService
 from .skill_service import SkillService
 from .mcp_service import McpService
@@ -206,10 +206,9 @@ class AgentService:
             budget=budget,
         )
 
-    async def prepare_resume_run(self, run_id: str) -> AsyncGenerator[dict, None]:
+    async def prepare_resume_run(self, run_id: str, **scope) -> AsyncGenerator[dict, None]:
         return await self.session_service.prepare_resume_run(
-            await self._profile_id(),
-            run_id,
+            await self._profile_id(), run_id, **scope
         )
 
     async def create_side_session(
@@ -271,29 +270,55 @@ class AgentService:
     async def get_token_stats(self, year: int | None = None) -> dict:
         return await self.token_stats_service.get_stats(await self._profile_id(), year=year)
 
-    async def get_run(self, run_id: str):
-        return await self.run_state_service.get_run(await self._profile_id(), run_id)
+    async def get_run(self, run_id: str, *, working_dir: str | None = None):
+        agent_id = await self._profile_id()
+        if working_dir is not None:
+            return await self.session_service.continuity.inspect(agent_id, run_id, working_dir)
+        return await self.run_state_service.get_run(agent_id, run_id)
+
+    async def project_runs(self, working_dir: str, session_id: str | None, limit: int):
+        return await self.session_service.continuity.recent(
+            await self._profile_id(), working_dir, session_id, limit
+        )
+
+    async def run_changes(self, run_id: str, working_dir: str):
+        return await self.session_service.continuity.changes(
+            await self._profile_id(), run_id, working_dir
+        )
+
+    async def _full_run_id(self, agent_id: str, run_id: str) -> str:
+        if is_short_id(run_id):
+            return (await self.run_state_service.get_run(agent_id, run_id)).run_id
+        return run_id
 
     async def list_observability_runs(self, *, limit: int):
         return self.observability_service.list_runs(await self._profile_id(), limit=limit)
 
     async def get_observability_run(self, run_id: str):
-        return self.observability_service.get_run(await self._profile_id(), run_id)
+        agent_id = await self._profile_id()
+        run_id = await self._full_run_id(agent_id, run_id)
+        return self.observability_service.get_run(agent_id, run_id)
 
     async def get_run_trace(self, run_id: str, *, limit: int):
-        return self.observability_service.get_trace(await self._profile_id(), run_id, limit=limit)
+        agent_id = await self._profile_id()
+        run_id = await self._full_run_id(agent_id, run_id)
+        return self.observability_service.get_trace(agent_id, run_id, limit=limit)
 
     async def list_observability_incidents(self, *, limit: int):
         return self.observability_service.list_incidents(await self._profile_id(), limit=limit)
 
     async def get_run_diagnosis(self, run_id: str):
-        return self.observability_service.get_diagnosis(await self._profile_id(), run_id)
+        agent_id = await self._profile_id()
+        run_id = await self._full_run_id(agent_id, run_id)
+        return self.observability_service.get_diagnosis(agent_id, run_id)
 
     async def get_observability_health(self, *, limit: int):
         return self.observability_service.get_health(await self._profile_id(), limit=limit)
 
     async def get_run_improvement_proposal(self, run_id: str):
-        return self.observability_service.get_improvement_proposal(await self._profile_id(), run_id)
+        agent_id = await self._profile_id()
+        run_id = await self._full_run_id(agent_id, run_id)
+        return self.observability_service.get_improvement_proposal(agent_id, run_id)
 
     async def resolve_run_approval(self, run_id: str, decision: ApprovalDecision):
         return await self.run_state_service.resolve_approval(

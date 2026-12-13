@@ -13,7 +13,6 @@ from fastapi import HTTPException
 
 from engine.execution import (
     EngineRequest,
-    RunStateError,
     RunStateStore,
     RunStatus,
     STEERING_BROKER,
@@ -33,6 +32,7 @@ from engine.llm.observability import generation_context
 from engine.observability.trace_store import _redact_secrets_in_text
 from common.yaml_utils import YamlConfigError
 
+from .continuity_service import ProjectContinuity
 from ..schemas.session import ContextCompressionOut, SessionOut, MessageOut, SteerOut
 from ..infrastructure.repositories.session_repo import SessionRepo
 from ..infrastructure.repositories.agent_profile_repo import AgentProfileRepo
@@ -692,47 +692,24 @@ class SessionService:
         async for event in stream:
             yield event
 
+    @property
+    def continuity(self) -> ProjectContinuity:
+        return ProjectContinuity(
+            self.run_state_store, self.session_repo, self._validate_identity, _redact_snapshot_text
+        )
+
     async def prepare_resume_run(
         self,
         agent_id: str,
         run_id: str,
+        *,
+        working_dir: str | None = None,
+        session_id: str | None = None,
     ) -> AsyncGenerator[dict, None]:
-        """Validate recovery without mutating the transcript before opening SSE."""
-        try:
-            if self.run_state_store is None:
-                raise HTTPException(503, "Run state is temporarily unavailable")
-            state = self.run_state_store.get(run_id)
-        except (ValueError, RunStateError) as exc:
-            raise HTTPException(404, "Run not found") from exc
-        if state is None or state.agent_id != agent_id or not state.session_id:
-            raise HTTPException(404, "Run not found")
-        if state.status not in {
-            RunStatus.INCOMPLETE,
-            RunStatus.FAILED,
-            RunStatus.CANCELLED,
-        }:
-            raise HTTPException(409, f"Run cannot be resumed from {state.status.value}")
-        if not state.identity_id:
-            raise HTTPException(409, "Run is missing its execution identity")
-        self._validate_identity(state.identity_id)
-
-        if not state.message_id:
-            raise HTTPException(
-                409,
-                "Run predates message-bound resume and cannot be resumed safely",
-            )
-        user_message = await self.session_repo.get_message(state.session_id, state.message_id)
-        if (
-            user_message is None
-            or user_message.get("role") != "user"
-            or not isinstance(user_message.get("content"), str)
-        ):
-            raise HTTPException(409, "Run message is no longer available for resume")
-        if not await self.session_repo.is_current_turn(state.session_id, state.message_id):
-            raise HTTPException(
-                409,
-                "Run has a newer user turn and cannot be resumed into this session safely",
-            )
+        """Repeat read-only preflight immediately before opening the stream."""
+        state, user_message = await self.continuity.target(
+            agent_id, run_id, working_dir=working_dir, session_id=session_id
+        )
         get_steering = getattr(self.session_repo, "get_steering_messages", None)
         steering_rows = (
             await get_steering(state.session_id, state.message_id)
@@ -759,7 +736,7 @@ class SessionService:
             skill_name=state.forced_skill,
             working_dir=state.working_dir,
             _history_override=history,
-            _resume_run_id=run_id,
+            _resume_run_id=state.run_id,
             _message_id=state.message_id,
             _execution_identity_id=state.identity_id,
             _steering_history=steering_history,
