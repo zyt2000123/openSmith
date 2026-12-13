@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from common.database import dedicated_connection
 
-from ..database import get_app_db
+from ..database import get_app_db, message_write_slot
 
 
 class SessionRepo:
@@ -371,12 +371,13 @@ class SessionRepo:
         db = await get_app_db()
         mid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
-        await db.execute(
-            "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (mid, session_id, role, content, kind, parent_message_id, now),
-        )
-        await db.commit()
+        async with message_write_slot():
+            await db.execute(
+                "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (mid, session_id, role, content, kind, parent_message_id, now),
+            )
+            await db.commit()
         return {
             "id": mid,
             "session_id": session_id,
@@ -414,7 +415,7 @@ class SessionRepo:
             raise ValueError("Empty replacement reply")
         mid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
-        async with dedicated_connection() as db:
+        async with dedicated_connection() as db, message_write_slot():
             await db.execute("BEGIN IMMEDIATE")
             try:
                 target = await db.execute_fetchall(self._CURRENT_TURN, (session_id, user_message_id))

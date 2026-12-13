@@ -19,7 +19,7 @@ from engine.observability import ObservabilityReader, TraceIntegrityError
 if TYPE_CHECKING:
     from engine.llm.observability import GenerationRecord
 
-from ..infrastructure.database import get_app_db
+from ..infrastructure.database import get_app_db, message_write_slot
 
 DbProvider = Callable[[], Awaitable[aiosqlite.Connection]]
 
@@ -150,21 +150,16 @@ WHERE NOT EXISTS (
 ORDER BY m.created_at ASC
 """
 
-# How long either import may hold SQLite's single writer lock before it commits
-# and gives a waiting writer a window.  Time is the criterion because rows are
-# not equally expensive, and a row count says nothing about what each row costs:
-# on 20k messages of which 5% are a 60KB transcript, 500 rows per transaction
-# held the lock 0.54s at the maximum and 0.09s at the median, which starved a
-# concurrent ``add_message``-shaped writer down to 11-16 attempts over the run
-# with a single write waiting up to 4.5s of its 5s busy_timeout.  On the same
-# budget the maximum hold is 0.02s and the writer gets ~160 attempts through.
+# Trace records have variable cost. Transcript tokenization is performed
+# outside the write slot so only small, uniform rows reach executemany.
 _WRITE_BATCH_SECONDS = 0.05
-
-# Second ceiling on the estimate backfill, so a transaction also stays bounded
-# in WAL pages and in how much work a crash discards, on a machine fast enough
-# that the time budget alone would swallow the whole transcript.  It is the
-# gate that fires in practice for small rows: 500 tiny INSERTs measure ~17ms.
-_ESTIMATE_COMMIT_INTERVAL = 500
+_ESTIMATE_COMMIT_INTERVAL = 128
+_INSERT_ESTIMATE = """
+    INSERT OR IGNORE INTO token_usage_events (
+        session_id, run_id, source_key, project_name, project_path, model,
+        input_tokens, output_tokens, total_tokens, occurred_at
+    ) VALUES (?, NULL, ?, '', '', 'local-estimate', ?, ?, ?, ?)
+"""
 
 logger = logging.getLogger(__name__)
 
@@ -404,7 +399,7 @@ class TokenStatsService:
         """
         try:
             return await self._sync_from_traces_inner()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             # A failed import must not leave its connection inside an open write
             # transaction: that would hold the database write lock for the
             # process lifetime and lock out every other writer.
@@ -725,51 +720,25 @@ class TokenStatsService:
         token_counts = await asyncio.to_thread(self._estimate_token_counts, rows)
 
         imported = 0
-        batch_rows = 0
-        batch_started = 0.0
-        for row, token_count in zip(rows, token_counts):
-            if token_count <= 0:
+        for offset in range(0, len(rows), _ESTIMATE_COMMIT_INTERVAL):
+            batch = []
+            for index in range(offset, min(offset + _ESTIMATE_COMMIT_INTERVAL, len(rows))):
+                row, count = rows[index], token_counts[index]
+                if count <= 0:
+                    continue
+                incoming = count if row["role"] != "assistant" else 0
+                batch.append((
+                    row["session_id"], f"message:{row['id']}", incoming, count - incoming,
+                    count, str(row["created_at"] or datetime.now(timezone.utc).isoformat()),
+                ))
+            if not batch:
                 continue
-            input_tokens = token_count if row["role"] != "assistant" else 0
-            output_tokens = token_count if row["role"] == "assistant" else 0
-            if batch_rows == 0:
-                batch_started = time.monotonic()
-            cursor = await db.execute(
-                """
-                INSERT OR IGNORE INTO token_usage_events (
-                    session_id, run_id, source_key, project_name, project_path, model,
-                    input_tokens, output_tokens, total_tokens, occurred_at
-                ) VALUES (?, NULL, ?, '', '', 'local-estimate', ?, ?, ?, ?)
-                """,
-                (
-                    row["session_id"],
-                    f"message:{row['id']}",
-                    input_tokens,
-                    output_tokens,
-                    token_count,
-                    str(row["created_at"] or datetime.now(timezone.utc).isoformat()),
-                ),
-            )
-            imported += max(cursor.rowcount, 0)
-            batch_rows += 1
-            # On its own connection this is a second writer, and SQLite grants
-            # the write lock to one connection at a time, so the only thing that
-            # keeps the request path alive is how long each transaction holds
-            # it.  Measured on 20k messages of which 5% are 60KB, against a
-            # concurrent ``add_message``-shaped INSERT at a 1s busy_timeout:
-            # committing every 500 rows lost 2 of 16 writes to ``database is
-            # locked``, and 3 of 14 on the second startup where the deletes have
-            # a populated table to walk; on this budget 0 of ~160 fail.  The
-            # rows are ``INSERT OR IGNORE`` on a unique source_key, so a
-            # partially committed backfill is resumed by the next startup, not
-            # duplicated.
-            if (
-                time.monotonic() - batch_started >= _WRITE_BATCH_SECONDS
-                or batch_rows >= _ESTIMATE_COMMIT_INTERVAL
-            ):
+            # Never wait for the slot inside a write transaction. The prior
+            # batch is committed and its unique source keys are safe to retry.
+            async with message_write_slot():
+                cursor = await db.executemany(_INSERT_ESTIMATE, batch)
+                imported += max(cursor.rowcount, 0)
                 await db.commit()
-                batch_rows = 0
-        await db.commit()
         return imported
 
     @staticmethod
