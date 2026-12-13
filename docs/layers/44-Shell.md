@@ -1,6 +1,6 @@
-# 11 · Shell 终端 UI
+# 44 · Shell 终端 UI
 
-> **定位**：`shell/` 12.6k 行非测试 TypeScript（含测试 19.5k 行）——用 Ink/React 把终端当成渲染目标，消费 SSE 事件流，支持主会话 + `/side` 双通道、中途 Steering、`smith doctor` 诊断与 HUD 预算监控，并自动拉起与守护后端进程。
+> Shell 使用 Ink/React 渲染主会话与旁路会话，处理 SSE、项目任务恢复、诊断和后端进程管理。`shell/src/` 约有 13.4k 行非测试 TypeScript，含测试约 20.6k 行。
 > **适合**：要改终端体验的人；想知道"为什么终端 UI 也需要 zustand 和 epoch"的人。
 
 ---
@@ -47,22 +47,24 @@
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `bridge.ts` | 1538 | 前后端桥接：命令分发（含 `/undo`）、`/side` 与 Steering 编排、流式消费、状态写入 |
-| `index.tsx` | 1375 | 根组件、`Static` 管理、面板切换 |
-| `api.ts` | 1417 | HTTP 客户端（含 checkpoints/rewind）、SSE 解析（27 类流事件，含 `tool_output_delta`/`subagent_progress`）、鉴权头 |
-| `store.ts` | 843 | zustand store（含 `main`/`side` 双通道快照与后台流更新） |
-| `transcript-state.ts` | 849 | 会话记录的纯函数状态机（含 `steering` / `elision` 块与工具/子 Agent 实时输出摘要） |
-| `transcript.tsx` | 692 | 会话记录渲染 |
-| `hud.tsx` | 608 | 状态栏与运行进度（含 `TaskBudget` 预算比与 `DroppedActionLedger` 提示） |
-| `input.ts` | 495 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
-| `commands.ts` | 513 | 24 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
-| `dev-server.ts` | 473 | 后端进程生命周期 |
-| `setup.ts` | 412 | 首次配置向导 |
+| `bridge.ts` | 1672 | 前后端桥接：命令分发（含 `/undo`）、`/side` 与 Steering 编排、流式消费、状态写入 |
+| `index.tsx` | 1411 | 根组件、`Static` 管理、面板切换 |
+| `api.ts` | 1515 | HTTP 客户端（含 checkpoints/rewind）、SSE 解析（27 类流事件，含 `tool_output_delta`/`subagent_progress`）、鉴权头 |
+| `store.ts` | 855 | zustand store（含 `main`/`side` 双通道快照与后台流更新） |
+| `transcript-state.ts` | 845 | 会话记录的纯函数状态机（含 `steering` / `elision` 块与工具/子 Agent 实时输出摘要） |
+| `transcript.tsx` | 688 | 会话记录渲染 |
+| `hud.tsx` | 601 | 状态栏与运行进度（含 `TaskBudget` 预算比与 `DroppedActionLedger` 提示） |
+| `input.ts` | 530 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
+| `commands.ts` | 517 | 24 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
+| `dev-server.ts` | 478 | 后端进程生命周期 |
+| `setup.ts` | 439 | 首次配置向导 |
 | `smith-ui-schema.ts` | 391 | 结构化 UI 的 schema 校验 |
 | `doctor.ts` | 316 | `smith doctor` CLI 与 `/doctor` TUI 诊断展示 |
 | `markdown-table.tsx` | 285 | 表格渲染 |
 | `token-panel.tsx` | 273 | Token 面板 |
-| `diff-parse.ts` / `diff-block.tsx` | 243 / 152 | 拆分为无 Ink 依赖的纯解析与 diff 视图渲染 |
+| `diff-parse.ts` / `diff-block.tsx` | 243 / 152 | 纯解析与差异渲染 |
+| `rewind.ts` | 76 | 文件变更、撤销预览与结果的逐项说明 |
+| `run-panel.tsx` | 240 | 项目任务、上次进度与全局列表 |
 
 ```mermaid
 flowchart TD
@@ -890,9 +892,15 @@ closeTurn · interruptTurn · resetChat · clearChat · startFreshSession · hyd
 
 ---
 
+### 7.2 项目任务恢复
+
+`NodeBridge.hydrateShell` 启动时按 `projectCwd()` 请求最近一项任务。`/runs` 的项目面板可切换到全局观测列表，按键见[快速上手](../guide/02-快速上手.md)。列表显示短编号，选中后使用完整编号。`prepareRunRecovery` 先核对目标和当前会话，再加载原会话，发起续跑时回传目录和会话编号。无参数恢复不会在当前任务被拒绝时自动续跑另一个会话。
+
+中断期间保留已显示的原答复。续跑收到 `done.reply_replaced=false`、失败或流中断时恢复旧文本并清理审批卡。`rewind.ts` 把每个文件的差异放入独立代码块，由 `transcript.tsx` 按列排列，文件内容含 Markdown 围栏时也能按行显示。
+
 ## 8. 配置向导
 
-`setup.ts`（412 行）驱动首次配置和 `/config`。
+`setup.ts` 驱动首次配置和 `/config`。启动使用有效配置，编辑时以平台 YAML 为基线，只提交发生变化的字段。详见 [LLM 集成](../subsystems/25-LLM集成.md)。
 
 ### 8.1 两套字段集
 
@@ -1005,15 +1013,15 @@ export function memoryMaintenanceLabel(maintenance): string | null
 
 ## 10. 后端进程生命周期
 
-`dev-server.ts`（473 行）的完整决策流见 [02 · 快速上手](../guide/02-快速上手.md) §6.1。这里补三个实现要点。
+`dev-server.ts`的完整决策流见 [02 · 快速上手](../guide/02-快速上手.md) §6.1。这里补三个实现要点。
 
-### 10.1 26 条 API 契约
+### 10.1 31 条 API 契约
 
 ```typescript
 export const REQUIRED_API_OPERATIONS = [
   { method: "GET",  path: "/api/config/llm" },
   { method: "POST", path: "/api/agent/sessions/{session_id}/messages/stream" },
-  // ... 共 26 条
+  // ... 共 31 条
 ] as const;
 
 export function findMissingApiOperations(paths: Record<string, unknown>): string[]
@@ -1165,12 +1173,13 @@ flowchart LR
 
 ## 13. 测试
 
-`shell/src` 里测试文件占 **6.9k 行**（41 个测试文件，19.7k 总量的 35%），涵盖 API/SSE、双通道 `/side`、`/undo` 检查点回滚、流式 Markdown、窄终端布局与终端注入净化等核心路径；主要大测试文件包括：
+`shell/src` 里测试代码约 7.2k 行。主要覆盖以下路径。
 
 | 测试 | 覆盖 |
 |---|---|
 | `api.test.ts` | HTTP 客户端、SSE 解码与 URL 构造 |
 | `bridge.test.ts` | 命令分发、批处理、竞态与事件消费 |
+| `continuity.test.ts` | 冷启动、项目范围、答复保留和两步撤销 |
 | `input.test.ts` | 按键处理与责任链 |
 | `transcript-state.test.ts` | 会话记录状态机（纯函数，含 `TOOL_OUTPUT_DELTA` / `SUBAGENT_PROGRESS`） |
 | `commands.test.ts` | 24 个面板命令（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
@@ -1186,7 +1195,7 @@ flowchart LR
 
 ### 13.0 测试锁住了什么
 
-`shell/src/*.test.ts(x)` 共 **41 个测试文件 / 326 个测试用例**（其中主要行为簇包括 SSE 解码、按键责任链、转录状态机、命令面板、面板渲染、HUD 与终端注入防护）：
+`shell/src/*.test.ts(x)` 共 42 个测试文件、339 个用例。
 
 | 测试文件 | 覆盖重点 |
 |---|---|
@@ -1273,7 +1282,7 @@ mkdir -p ~/.agent-smith && printf token > ~/.agent-smith/auth_token && chmod 600
 | 会话记录上限 / 裁剪目标 | 200 / 150 | `store.ts` |
 | 探测超时 | 3000 ms | `dev-server.ts` |
 | 端口扫描范围 | 首选端口起 21 个 | `dev-server.ts` |
-| 必需 API 操作 | 26 条 | `dev-server.ts` |
+| 必需 API 操作 | 31 条 | `dev-server.ts` |
 | 斜杠命令 | 20 个 | `commands.ts` |
 | 顶层模式 | boot / setup / chat | `store.ts` |
 | 技能状态 | 7 个 | `transcript-state.ts` |

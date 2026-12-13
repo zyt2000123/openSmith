@@ -1,7 +1,7 @@
-# 09 · Server API 层
+# 43 · Server API 层
 
-> **定位**：`server/` 7.6k 行——47 个路由端点 + `/api/health`（共 48 个）、14 个 service、并发控制、`/side` 旁路会话、文件快照回滚与 `/steer`、自动任务调度器、Vault 与本地鉴权。
-> **适合**：要加端点的人；想理解"一个 7.6k 行的后端怎么撑起完整 Agent 生命周期"的人。
+> Server 有 50 个鉴权端点和 1 个健康检查端点。15 个服务模块负责会话、项目任务、文件撤销、自动任务、配置与凭据管理。
+> 阅读本章可以了解从 HTTP 请求到 Agent 运行、持久化和恢复的边界。
 
 ---
 
@@ -10,12 +10,12 @@
 ```mermaid
 flowchart TD
     SH["Shell / 任何本地客户端"] -->|"Bearer auth_token"| MW["CORS + require_auth"]
-    MW --> R1["routers/agent.py<br/>39 端点 · 380 行"]
+    MW --> R1["routers/agent.py<br/>42 端点"]
     MW --> R2["routers/config.py<br/>5 端点 · 144 行"]
     MW --> R3["routers/vault.py<br/>3 端点 · 51 行"]
     HE["/api/health<br/>免鉴权"] -.-> MAIN["main.py"]
 
-    R1 --> SVC["services/ · 14 个"]
+    R1 --> SVC["services/ · 15 个"]
     R2 --> SVC
     R3 --> SVC
     SVC --> REPO["infrastructure/repositories/<br/>3 个仓库"]
@@ -32,7 +32,7 @@ flowchart TD
 
 ---
 
-## 2. 端点全表（共 48 个）
+## 2. 端点全表（共 51 个）
 
 ### 2.1 Agent 档案（2）
 
@@ -41,7 +41,7 @@ flowchart TD
 | GET | `/api/agent` | 取 Agent 档案 |
 | POST | `/api/agent/ensure` | 幂等创建档案（201） |
 
-### 2.2 会话、旁路会话、快照回滚与 Steering（13）
+### 2.2 会话、旁路会话、快照回滚与 Steering（14）
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
@@ -57,7 +57,8 @@ flowchart TD
 | **POST** | **`/api/agent/sessions/{id}/messages/stream`** | **主入口：SSE 事件流（含 `tool_output_delta`、`subagent_progress`）** |
 | POST | `/api/agent/sessions/{id}/steer` | 向活跃 Run 注入中途纠偏（拒绝时 409） |
 | GET | `/api/agent/sessions/{id}/checkpoints` | 列出该会话按 Run 归档的写前文件检查点 |
-| POST | `/api/agent/sessions/{id}/rewind` | 按 `run_id`（缺省为最近一次写入 Run）回滚文件改动 |
+| GET | `/api/agent/sessions/{id}/rewind/preview` | 可传 `run_id`，返回逐文件预览与 `preview_token` |
+| POST | `/api/agent/sessions/{id}/rewind` | 复查 `run_id`、`preview_token`，旧检查点还须明确传入 `confirm_legacy` |
 
 ### 2.3 技能 / MCP / 项目指令（4）
 
@@ -72,7 +73,7 @@ flowchart TD
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/api/agent/memory/status` | 记忆维护状态 |
+| GET | `/api/agent/memory/status` | 传 `working_dir` 读取该项目的维护进度。省略时返回空闲 |
 | GET | `/api/agent/token-stats` | Token 用量看板 |
 | GET | `/api/agent/doctor` | 静态环境与沙箱诊断（`run_probes=False`） |
 | POST | `/api/agent/doctor/probe` | 含 8 项活体沙箱探测的完整诊断（45s 超时 → 504） |
@@ -89,12 +90,14 @@ flowchart TD
 | GET | `/api/agent/observability/runs/{id}/diagnosis` | 失败诊断 |
 | GET | `/api/agent/observability/runs/{id}/improvement-proposal` | 改进建议 |
 
-### 2.6 运行控制（3）
+### 2.6 项目任务与运行控制（5）
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/api/agent/runs/{id}` | 运行状态 |
-| POST | `/api/agent/runs/{id}/resume` | 恢复被中断的运行（SSE） |
+| GET | `/api/agent/continuity` | 按 `working_dir` 查询主会话任务，可传 `session_id` 和 `limit`（默认 10，范围 1–50） |
+| GET | `/api/agent/runs/{id}/changes` | 传 `working_dir`，对比写入前与当前内容，无撤销授权 |
+| GET | `/api/agent/runs/{id}` | 返回运行状态。指定 `working_dir` 时核对项目并说明 `resume_blocked` |
+| POST | `/api/agent/runs/{id}/resume` | Shell 发送 `working_dir` 与 `session_id`，通过校验后续跑（SSE） |
 | POST | `/api/agent/runs/{id}/approval` | **提交审批结果** |
 
 ### 2.7 自动任务（6）
@@ -355,82 +358,37 @@ finally:
 
 这段写法有点啰嗦，但它处在 `finally` 里——**清理路径出错的代价比多写四行大得多**。
 
-### 4.7 续跑的七道校验
+### 4.7 查询项目任务与准备续跑
 
-`prepare_resume_run()` 是这个 service 里防御最密的函数。方法名里的 "prepare" 有确切含义，docstring 说明了：
+`continuity_service.ProjectContinuity` 让查询、预检和续跑使用同一套判断。`GET /continuity` 只读取当前项目保留的主会话记录，按更新时间倒序返回。标题来自原始用户轮次，经过脱敏和截断。列表与文件对比都不运行工具或调用模型。已删除的会话和临时旁路对话不进入列表。
 
-> Validate recovery and discard stale output **before opening an SSE response**.
+`prepare_resume_run()` 在建立 SSE 流前完成以下检查。
 
-一旦 SSE 流开了，就没法再返回一个干净的 HTTP 错误码了——客户端已经在读流。所以全部校验必须在流打开前同步完成。
+| 检查 | 不通过时的处理 |
+|---|---|
+| 存储可用，运行属于当前 Smith，原会话仍在 | 存储故障返回 503，记录未知或已过期返回 404 |
+| 完整 ID 或 8–31 位小写十六进制前缀唯一 | 同一 Smith 下有多个匹配时返回 409，请选择列表项或更长 ID |
+| 会话与项目一致，原工作目录仍指向同一物理目录 | 指定会话不符、目录消失或被重定向时拒绝。新运行保存原目录的解析结果和项目根。旧记录按可用路径核对 |
+| 运行处于 `failed`、`cancelled` 或 `incomplete`，无活跃运行，执行身份仍可用 | 已完成的运行不会重跑。只读查询会说明阻塞原因 |
+| 原用户消息存在，且其后没有新普通用户轮次 | `SessionRepo.is_current_turn` 使用 `NOT EXISTS` 查询，不限制条数。中途补充的 `steering` 消息仍属于原轮次 |
+
+兼容旧客户端的续跑请求可以省略请求体。Shell 总是回传选中的会话和当前目录，执行仍使用原工作目录。开始读取历史和提交答复时各复查一次消息归属。工具副作用沿用原运行的执行记录，审批只在当前请求中有效。
+
+### 4.8 恢复答复的提交顺序
+
+`EngineRequest.commit_reply` 是可选的异步回调。Server 只为续跑绑定它，Engine 在生成完成后、写入完成状态前调用。普通新对话可在断连时保存用户已看到的片段。续跑只接受已提交且非空的正文，运行提示、原始流片段和临时草稿都不能替换旧答复。
 
 ```mermaid
-flowchart TD
-    A["prepare_resume_run(agent_id, run_id)"] --> B{"run_state_store 可用"}
-    B -->|"否"| E1["503 Run state is<br/>temporarily unavailable"]
-    B -->|"是"| C{"run 存在 / 属于该 agent<br/>/ 有 session_id"}
-    C -->|"否"| E2["404 Run not found"]
-    C -->|"是"| D{"status ∈ {incomplete,<br/>failed, cancelled}"}
-    D -->|"否"| E3["409 Run cannot be<br/>resumed from {status}"]
-    D -->|"是"| F{"有 identity_id<br/>且身份仍存在"}
-    F -->|"否"| E4["409 missing its<br/>execution identity"]
-    F -->|"是"| G{"有 message_id"}
-    G -->|"否"| E5["409 predates message-bound<br/>resume"]
-    G -->|"是"| H{"该消息还在<br/>且 role=user"}
-    H -->|"否"| E6["409 message is no<br/>longer available"]
-    H -->|"是"| I{"之后有新的<br/>用户消息吗"}
-    I -->|"有"| E7["409 has a newer user turn"]
-    I -->|"没有"| J["✓ 取该消息之前的历史<br/>转交 prepare_stream_message"]
-
-    style J fill:#e8f5e9
+graph LR
+    A["已保存的部分答复"] --> B{"模型成功并有正式正文？"}
+    B -->|否| C["保留旧答复"]
+    B -->|是| D["独立 SQLite 连接 BEGIN IMMEDIATE"]
+    D --> E{"复查轮次，删除旧答复并插入新答复"}
+    E -->|失败| F["回滚，记录失败"] --> C
+    E -->|成功| G["提交后发布完成状态"]
 ```
 
-七道校验对应七种"不能安全续跑"的情况：
-
-| # | 校验 | 状态码 | 为什么不能续 |
-|---|---|---|---|
-| 1 | run state 存储可用 | 503 | 基础设施暂时不可用，可重试 |
-| 2 | run 存在且归属正确 | 404 | 不存在，或试图续别人的 run |
-| 3 | 状态可续 | 409 | 已完成的 run 续跑会产生重复回复 |
-| 4 | 有执行身份且身份仍存在 | 409 | 身份被删了，续跑会用错误的配置 |
-| 5 | 有 `message_id` | 409 | **老数据**，无法确定该续哪条消息 |
-| 6 | 该消息仍存在且是用户消息 | 409 | 消息被删了 |
-| 7 | 之后没有新的用户消息 | 409 | **会话已经往前走了** |
-
-第 5 条的错误文案很直白：`"Run predates message-bound resume and cannot be resumed safely"`。早期版本的 run 没有绑定具体消息，续跑时无法确定该重放哪一轮对话。宁可拒绝也不猜——猜错会把一段无关的回复插进会话中间。
-
-第 7 条是最容易被忽略的：
-
-```python
-# A newer user turn after this run's message means the session moved past
-# it; the check is bounded to the tail, which is all that can invalidate
-# a resume.
-after_rows = await self.session_repo.get_messages_since(
-    state.session_id, state.message_id, limit=20
-)
-if any(row.get("role") == "user" for row in after_rows):
-    raise HTTPException(409, "Run has a newer user turn ...")
-```
-
-假设一次 run 崩了，用户没等它恢复就又问了一个新问题。这时再去续跑那个旧 run，产出的回复会插在**一段已经完成的对话之后**，答非所问。
-
-检查只看尾部 20 条（`limit=20`）——注释解释了为什么这样够：只有在目标消息**之后**出现的用户消息才能让续跑失效，而这些一定在尾部。全表扫描不会带来更多正确性，只会更慢。
-
-### 4.8 陈旧输出何时才被丢弃
-
-函数末尾那段注释是整个续跑设计的核心：
-
-> This completes ownership and identity validation **synchronously, before any state is mutated**. The stale partial assistant output is discarded **only once the resumed stream actually produces a replacement reply** (see `_stream_message`'s finally), so **a failed resume never loses it**.
-
-两个时序保证：
-
-| | 时机 | 保证 |
-|---|---|---|
-| **校验** | 全部在改动任何状态之前 | 失败的续跑请求不留任何副作用 |
-| **丢弃旧输出** | 直到新回复真的产出 | 续跑本身失败时，原来那半截回复还在 |
-
-第二条尤其重要。朴素实现会在续跑开始时就删掉旧的部分回复（"反正要重新生成"），但如果续跑本身也失败了——模型不可用、又一次崩溃——用户就**同时失去了旧的半截回复和新的回复**，比不续跑还糟。
-
-正确做法是把删除推迟到 `_stream_message` 的 `finally`，且只在确实产生了替代内容时执行。这让续跑成为一个**要么改进要么不变**的操作，永远不会让状态变差。
+`session_repo.replace_interrupted_reply` 将复查、删除与插入放在同一个事务中。数据库异常使运行进入 `failed`，原因是 `reply_persistence_failed`，仍可重试。终端依据 SSE `done.reply_replaced` 决定是否保留旧答复。运行状态文件与 SQLite 分开保存，这个顺序不提供跨文件系统的原子事务。
 
 ---
 
@@ -560,7 +518,7 @@ flowchart LR
 
 > Retry due memory maintenance **even when no new conversation arrives**.
 
-否则用户一整天不对话，积压的证据就永远不会被编译。
+`run_memory_maintenance_tick` 仅枚举到期的项目目录。一个项目维护出错时仍会继续下一个，未归属的旧目录不参加。
 
 `run_scheduler_tick()` 被单独拆出来的理由写在 docstring 里：**"split out for deterministic tests"**——测试可以调一次 tick 而不用跑无限循环。
 
@@ -705,30 +663,31 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
 
 ---
 
-## 7. Service 层：14 个
+## 7. Service 层的 15 个模块
 
 | Service | 行数 | 职责 |
 |---|---|---|
-| `session_service` | 1256 | 主会话与 `/side` 旁路会话、`/steer` 中途纠偏、SSE 流翻译、并发锁、上下文压缩 |
-| `token_stats_service` | 941 | Token 统计、trace 增量导入、generation 落库与成本估算 |
+| `continuity_service` | 260 | 按项目列出任务、对比文件、校验恢复范围 |
+| `session_service` | 1306 | 主会话与 `/side` 旁路会话、`/steer` 中途纠偏、SSE 流翻译、并发锁、上下文压缩 |
+| `token_stats_service` | 910 | Token 统计、trace 增量导入、generation 落库与成本估算 |
 | `auto_task_service` | 630 | 自动任务生命周期、槽位预留与租约并发 |
-| `config_service` | 628 | LLM 配置读写校验、中转模型发现与 `sandbox:` 沙箱配置校验 |
-| `agent_service` | 344 | 单 Smith 档案聚合门面与 Doctor 诊断封装 |
-| `engine_runtime` | 224 | 引擎装配、LLM 客户端缓存、MCP 会话池 |
-| `mcp_service` | 158 | MCP 服务器与工具发现（含 Vault 占位符解析与错误脱敏） |
+| `config_service` | 629 | LLM 配置读写校验、中转模型发现与 `sandbox:` 沙箱配置校验 |
+| `agent_service` | 387 | 单 Smith 档案聚合门面与 Doctor 诊断封装 |
+| `engine_runtime` | 227 | 引擎装配、LLM 客户端缓存、MCP 会话池 |
+| `mcp_service` | 149 | MCP 服务器与工具发现（含 Vault 占位符解析与错误脱敏） |
 | `skill_service` | 114 | 技能列表与启停 |
-| `project_instruction_service` | 111 | 项目 `.smith/SMITH.md` 模板初始化（`O_CREAT\|O_EXCL\|O_NOFOLLOW`） |
-| `run_state_service` | 90 | 运行状态查询与审批决议 |
+| `project_instruction_service` | 107 | 项目 `.smith/SMITH.md` 模板初始化（`O_CREAT\|O_EXCL\|O_NOFOLLOW`） |
+| `run_state_service` | 114 | 运行状态查询与审批决议 |
 | `observability_service` | 85 | 可观测数据查询 |
 | `vault_service` | 62 | 本地凭据库 `VaultStore` 写接口与元数据列表（不返回明文） |
 | `agent_profile_service` | 59 | 档案文件初始化 |
-| `scheduler` | 53 | 后台 60 秒调度循环（自动任务 + 记忆空闲维护） |
+| `scheduler` | 75 | 后台 60 秒调度循环（自动任务 + 记忆空闲维护） |
 
 ### 7.1 `agent_service` 是门面
 
-`agent.py` 的 37 个端点里有 20 多个都注入 `AgentService`。它把多个专门 service 聚合成一个，让路由层只依赖一个东西。
+`routers/agent.py` 把会话、任务、诊断等操作交给 `AgentService`，再由专门的服务执行。
 
-### 7.2 `config_service` 为什么有 628 行
+### 7.2 `config_service` 的职责
 
 因为配置写入要做的事很多：
 
@@ -756,7 +715,7 @@ flowchart LR
 
 ### 7.4 `config_service`：一半代码在拒绝非法输入
 
-628 行里有 **16 个 `_validate_*` / `_apply_*` 方法**。为什么一个"改配置"的端点要这么多？
+保存之前，`_validate_*` 和 `_apply_*` 分别校验并应用改动。
 
 ```mermaid
 flowchart TD
@@ -815,7 +774,9 @@ _MAX_RELAY_BODY_BYTES = 5 * 1024 * 1024
 
 ---
 
-### 7.5 `token_stats_service`：684 行做什么
+### 7.5 `token_stats_service` 的入库路径
+
+启动回填使用独立连接。`_estimate_token_counts` 在线程中预先分词，持有写锁期间只执行每批最多 128 条的 `executemany` 和提交。`infrastructure/database.py` 的 `message_write_slot()` 让同一事件循环内的前台消息写入、续跑替换和后台批次按排队顺序获得写入机会。每批提交后释放，其他进程仍由 SQLite 协调。按消息 ID 去重，重启时可继续补缺。
 
 ```mermaid
 flowchart TD
@@ -922,9 +883,7 @@ async def get_messages_before(session_id, ...)
 
 `since` / `before` 两个方向都有，因为**压缩要向前取**（`_COMPRESS_BYTE_CAP` 边取边算字节），**恢复要向后取**。
 
-**③ `discard_assistant_messages_after_user`。**
-
-用在中断恢复：一次运行被打断后，那条用户消息之后的助手消息是半成品，重跑前要丢掉。**否则重跑会在一段残缺回复的基础上继续写。**
+**③ `is_current_turn` 和 `replace_interrupted_reply`** 负责校验与事务替换。续跑期间旧答复仍可读，详见 §4.7–4.8。
 
 ### 8.2 `auto_task_repo`：租约的三个方法
 
@@ -1231,7 +1190,7 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 ## 12. 设计取舍
 
-**① 路由极薄。** `agent.py` 的 31 个端点只占 278 行。所有逻辑在 service，所以换一个前端协议（比如 WebSocket）不需要重写业务。
+**① 路由极薄。** `agent.py` 的 42 个端点委托服务执行业务逻辑，复用服务时不依赖 HTTP 请求。
 
 **② 不为单消费方的表建仓库。** 三张表直接在 service 里操作。少一层间接，代价是这三张表的 SQL 散在 service 里。
 
@@ -1249,9 +1208,9 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 `server/` 6 100 行里，同样的处理方式在不同 service 之间重复出现。它们构成了这一层的"默认写法"：
 
-**① 校验全部在改状态之前，且同步完成。** `prepare_resume_run` 的七道校验、`prepare_stream_message` 在返回生成器前校验、配置写盘前再校验一次（§7.4.2）。理由是共同的：**一旦开始产生副作用（写库、开 SSE 流、启动 run），就没有干净的回退路径了**。HTTP 的错误码只在响应头发出去之前有意义。
+**① 开始执行前先校验。** `prepare_resume_run` 与 `prepare_stream_message` 在返回生成器前检查请求，确保在启动 SSE 之前能返回准确的 HTTP 错误码。配置写盘前也会校验更新。
 
-**② 失败路径不能让状态变差。** 续跑失败保留旧回复（§4.8）、拒绝旧 run 时不删后来的对话、预留的并发槽在启动取消时归还。一个操作要么改进状态要么保持不变，**不存在"试了一半"的中间态**。§13.1 的五个测试全都在守这条。
+**② 失败时保留已有成果。** 续跑失败保留旧回复（§4.8），拒绝旧运行时保留后续对话。文件撤销可能部分成功，每个文件都有独立结果。
 
 **③ 归属校验放在仓库层而非路由层。** `get_owned` / `_owned` 后缀的方法（§8.1）让每一条数据访问路径都必须带上 `agent_id`。路由层的检查会被新增端点绕过，仓库层的则是必经之地。这是把安全约束放在**收敛点**而不是**入口点**。
 
@@ -1279,36 +1238,18 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 ## 13. 测试锁住了什么
 
-`server/tests/` **220 个测试**，分布很能说明这一层的风险在哪：
+`server/tests/` 收集 34 个测试文件、330 项用例，其中 5 项真实模型冒烟测试需要主动启用。
 
-| 文件 | 数量 | 覆盖 |
-|---|---|---|
-| `test_common_infrastructure.py` | 38 | 见 [13 · Common 基础设施](40-Common.md) §10 |
-| `test_session_service.py` | 31 | 会话、流式、续跑 |
-| `test_config_service.py` | 24 | 配置校验 |
-| `test_auto_task_service.py` | 19 | 自动任务并发 |
-| `test_config_loader.py` | 18 | 五层配置合并 |
-| `test_token_stats_service.py` / `test_auto_task_repo.py` / `test_agent_router.py` | 各 9 | 用量、租约、路由 |
-| `test_cron.py` / `test_auth.py` | 各 7 | cron 解析、鉴权 |
-| 其余 14 个文件 | 40 | 各 service 与端到端冒烟 |
+### 13.1 续跑、撤销与项目边界
 
-**并发与租约占了最大比重**——19 + 9 个测试围绕自动任务，因为这是唯一一处"请求返回后代码还在跑"的地方。
-
-### 13.1 续跑：五个测试钉住"不丢数据"
-
-§4.8 说续跑是"要么改进要么不变"的操作，这五个测试从五个角度确认：
-
-| 测试 | 验证 |
+| 文件 | 验证内容 |
 |---|---|
-| `resume_run_reuses_session_scope_and_discards_partial_reply` | 成功续跑**才**丢弃旧的半截回复 |
-| **`resume_that_fails_before_text_preserves_the_partial_reply`** | 续跑在产出文本前就失败 → **旧回复还在** |
-| **`resume_that_retracts_everything_preserves_the_partial_reply`** | 续跑产出后又全部撤回 → **旧回复还在** |
-| `resume_run_rejects_an_older_run_without_deleting_later_turns` | 拒绝旧 run 时**不删除**后来的对话（§4.7 第 7 条） |
-| `prepare_resume_rejects_a_retired_identity_without_discarding_partial_reply` | 身份失效时拒绝，且不丢旧回复（§4.7 第 4 条） |
+| `test_continuity.py` | 两个项目、短 ID 冲突、目录变化、旧记录、限流、断连、数据库回滚与成功重试、文件变化后验证结果失效 |
+| `test_session_service.py` | 续跑身份、可见文本和草稿、取消时保存、流开始前的校验 |
+| `test_steering_api.py` | 中途补充不会被当成新用户轮次 |
+| `test_token_stats_service.py` | 估算去重、中断后重试和回填期间的前台写入 |
 
-三个测试名里都带 "preserves the partial reply" / "without discarding"——这不是重复，是把"失败路径不能有副作用"这条性质在三种不同的失败时点上分别钉死。任何一次重构如果把删除操作提前，都会至少打红其中一个。
-
-`prepare_stream_message_validates_before_returning_a_generator` 则守着 §4.7 开头那条：**校验必须在返回生成器之前完成**。生成器一旦返回，SSE 就开了，没法再给出干净的 HTTP 错误码。
+测试通过临时目录和数据库验证文件内容、运行状态与实际对话行。
 
 ### 13.2 自动任务：并发防线的逐条验证
 

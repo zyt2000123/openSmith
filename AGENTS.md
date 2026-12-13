@@ -97,6 +97,18 @@ snapshot repo (`_snapshot.py`), and advance per-view cursors (`.compile_offset`
 reclaims consumed evidence older than 7 days up to the trailing cursor, and
 compacts snapshots.
 
+Smith uses `common/projects.py` to identify a physical checkout. The profile's
+`context.md` is shared. Project files below `memory/`, evidence, compilation
+cursors and Git snapshots belong to `agent/projects/<root-hash>/`. A legacy
+`agent/memory/` is never assigned automatically. Use `engine.memory.migrate`
+only for reviewed single-project data. See `docs/subsystems/21-记忆系统.md`.
+
+Use `/runs` for local task recovery. `/undo` previews a checkpoint. Confirm with
+`/undo apply` for verified files or `/undo legacy` to include unverified old
+entries. Preserve later edits. Only replace interrupted replies after a
+successful delivery transaction. In routing, explicit skills take precedence
+over lexical matches, subject to installation, session scope and enablement.
+
 ## 4. Product Language
 
 Use: "Smith", "Agent", "skill", "session", "memory", "tool", "template",
@@ -119,10 +131,10 @@ Plus `shell/` as the terminal frontend (Ink/React, calls server over HTTP).
 | Layer | Directory | Source lines (non-test) | Responsibility |
 |---|---|---|---|
 | Infrastructure | `common/` | 2.1k | Paths, SQLite connection, YAML read/write, hash chain, Vault credential store, sensitive rules SSoT. Zero business logic. |
-| Execution | `engine/` | 39.4k | Agent framework: LLM (Anthropic prompt caching + OpenAI-compatible), pipeline + ReAct (active-turn compaction + read-only batching), sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/bwrap/doctor + live stdout/stderr streaming), observability. Zero platform knowledge. |
+| Execution | `engine/` | 40.1k | Agent framework: LLM (Anthropic prompt caching + OpenAI-compatible), pipeline + ReAct (active-turn compaction + read-only batching), sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/bwrap/doctor + live stdout/stderr streaming), observability. Zero platform knowledge. |
 | Content | `agents/` | 11.1k | Smith identity seed, pipelines, gates, conditions, tools, skills, subagents, hooks, safety rules. Pure content. |
-| Platform | `server/` | 7.6k | FastAPI. Orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 48 HTTP/SSE endpoints (47 router endpoints across `agent`/`config`/`vault` + `/api/health`). |
-| Terminal UI | `shell/` | 12.8k TS | Ink shell (`smith`, `smith doctor`). Dual-channel TUI (`/side`), `/undo` checkpoint rewind, live tool/sub-agent progress, steering, approval cards, auto-starts the backend. |
+| Platform | `server/` | 8.0k | FastAPI. Orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 51 HTTP/SSE endpoints (50 router endpoints across `agent`/`config`/`vault` + `/api/health`). |
+| Terminal UI | `shell/` | 13.4k TS | Ink shell (`smith`, `smith doctor`). Dual-channel TUI (`/side`), `/runs` task recovery, `/undo` preview and confirmation, live tool/sub-agent progress, steering, approval cards, auto-starts the backend. |
 
 Rules:
 
@@ -143,7 +155,7 @@ Rules:
 - `agents/smith/` is where Smith's built-in identity seed lives
 - New capabilities → add skills, not new agents
 - `engine/observability/` and `engine/execution/orchestration/run_state.py`
-  share `~/.agent-smith/runs/`: observability retention prunes both (plus
+  share `~/.agent-smith/agent/runs/`: observability retention prunes both (plus
   per-run entries in `ToolExecutionLedger` via `ToolExecutionLedger.prune_run()`)
   through `RunStateStore.prune()`, so `AGENT_SMITH_OBSERVABILITY_*` also bounds
   how long a finished run stays resumable.
@@ -161,7 +173,7 @@ platform-write protection on it.
 | Backend spawn | `shell/src/dev-server.ts` (runs `uv run uvicorn app.main:app`) |
 | Engine assembly | `server/app/services/engine_runtime.py` |
 | Agent lifecycle | `server/app/services/agent_profile_service.py` |
-| Chat + execution | `server/app/services/session_service.py` (main + `/side` + `/steer` + `/undo`) |
+| Chat + execution | `server/app/services/session_service.py` (chat, recovery and rewind), `server/app/services/continuity_service.py` (project history and preflight) |
 | Vault & sandbox API | `server/app/routers/vault.py`, `server/app/routers/config.py` |
 | Run lifecycle | `engine/execution/orchestration/lifecycle.py` |
 | Agent dispatch | `engine/execution/orchestration/agent_loop.py` |
@@ -270,9 +282,9 @@ python3 docs/check-links.py
 cd server && uv run uvicorn app.main:app --port 8000
 ```
 
-Current test inventory: engine 1,419 tests (including 26-case replay eval suite
+Current test inventory: engine 1,501 tests (including 26-case replay eval suite
 across 8 categories and Round 2 hardening suites; 1 Linux `bwrap` test skipped
-on macOS), server 280 tests (33 files; 5 skipped), shell 41 test files (326 test
+on macOS), server 330 tests (34 files, 5 opt-in), shell 42 test files (339 test
 cases). GitHub Actions CI (`.github/workflows/ci.yml`) runs all 4 jobs (`Docs
 Links`, `Engine Tests & Replay Eval` with Linux `bwrap`, `Server Tests`, `Shell
 Lint, Build & Test`). The engine's Seatbelt skips appear on Linux only
