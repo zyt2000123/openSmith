@@ -499,6 +499,14 @@ function handlePickerInput(key: Key, options: ShellInputOptions): boolean {
   return handleSkillsNavigation(key, options);
 }
 
+function handleViewInput(input: string, key: Key, options: ShellInputOptions): boolean {
+  return (
+    handleChannelToggle(input, key, options) ||
+    handleViewToggle(input, key, options) ||
+    handleRunNavigation(input, key, options)
+  );
+}
+
 export function routeInput(input: string, key: Key, options: ShellInputOptions): void {
   if (handleCtrlC(input, key, options)) return;
   if (options.compressing) {
@@ -512,9 +520,7 @@ export function routeInput(input: string, key: Key, options: ShellInputOptions):
   }
   if (handleModelPickerInput(key, options)) return;
   if (handleApprovalInput(key, options)) return;
-  if (handleChannelToggle(input, key, options)) return;
-  if (handleViewToggle(input, key, options)) return;
-  if (handleRunNavigation(input, key, options)) return;
+  if (handleViewInput(input, key, options)) return;
   if (handleQueuedEdit(key, options)) return;
   if (handlePickerInput(key, options)) return;
   if (handleTokenNavigation(key, options)) return;

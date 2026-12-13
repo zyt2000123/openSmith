@@ -127,6 +127,17 @@ export function createSetupDraft(config: LlmConfig | null): SetupDraft {
   };
 }
 
+/** Match startup readiness without copying inherited credentials into a draft. */
+export function setupRequirement(draft: SetupDraft, config: LlmConfig | null): string | null {
+  const effective = config?.effective;
+  const missing = (field: "base_url" | "model") =>
+    !draft[field].trim() && (!effective || effective.missing.includes(field));
+  if (missing("base_url") || missing("model")) return "Base URL and model required.";
+  const savedKey = effective?.has_api_key ?? (config?.has_api_key || config?.routes?.interactive?.has_api_key);
+  if (!savedKey && !draft.api_key.trim() && !draft.interactive_api_key.trim()) return "API key required.";
+  return null;
+}
+
 export function isEditableSetupField(field: SetupField): field is EditableSetupField {
   return field !== "save";
 }

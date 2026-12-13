@@ -184,7 +184,7 @@ function applyBatchedStreamEvent(
   messageBatcher: TextBatcher,
   provisionalBatcher: ProvisionalBatcher,
   applyEvent: (event: StreamEvent) => void,
-): StreamTerminalStatus | null {
+): TerminalOutcome | null {
   if (event.type === "message") {
     provisionalBatcher.flush();
     messageBatcher.push(event.text);
@@ -204,7 +204,8 @@ function applyBatchedStreamEvent(
     provisionalBatcher.flush();
   }
   applyEvent(event);
-  return event.type === "done" ? event.status : null;
+  if (event.type !== "done") return null;
+  return { status: event.status, reason: event.reason, replyReplaced: event.replyReplaced };
 }
 
 export class NodeBridge {
@@ -1130,6 +1131,16 @@ export class NodeBridge {
     }
   }
 
+  private async latestRecoveryTarget(expected?: string): Promise<ProjectRun | null> {
+    const [latest] = await listProjectRuns(this.s.baseUrl, expected, 1);
+    // Do not silently skip a completed task and start an older session.
+    if (!latest?.resumable || (expected && latest.session_id !== expected)) {
+      this.s.set({ statusLine: latest?.resume_blocked || "No recoverable task here. Use /runs to choose a task." });
+      return null;
+    }
+    return latest;
+  }
+
   private async prepareRunRecovery(
     requested?: string,
     selectedSession?: string,
@@ -1139,12 +1150,8 @@ export class NodeBridge {
     let expected = requested ? selectedSession : this.s.currentSession?.id;
     try {
       if (!runId) {
-        const [latest] = await listProjectRuns(this.s.baseUrl, expected, 1);
-        // Do not silently skip a completed task and start an older session.
-        if (!latest?.resumable || (expected && latest.session_id !== expected)) {
-          this.s.set({ statusLine: latest?.resume_blocked || "No recoverable task here. Use /runs to choose a task." });
-          return null;
-        }
+        const latest = await this.latestRecoveryTarget(expected);
+        if (!latest) return null;
         runId = latest.run_id;
         expected = latest.session_id;
       }
@@ -1539,9 +1546,7 @@ export class NodeBridge {
     signal: AbortSignal,
     channel: ChatChannel = this.s.activeChannel,
   ): Promise<TerminalOutcome | null> {
-    let terminalStatus: StreamTerminalStatus | null = null;
-    let terminalReason: string | undefined;
-    let replyReplaced: boolean | undefined;
+    let terminal: TerminalOutcome | null = null;
     const messageBatcher = createTextBatcher((batched) =>
       this.s.applyEventForChannel(channel, { type: "message", text: batched }),
     );
@@ -1552,9 +1557,10 @@ export class NodeBridge {
     try {
       for await (const event of events) {
         if (signal.aborted) break;
-        const status = applyBatchedStreamEvent(event, messageBatcher, provisionalBatcher, (next) =>
+        const outcome = applyBatchedStreamEvent(event, messageBatcher, provisionalBatcher, (next) =>
           this.s.applyEventForChannel(channel, next),
         );
+        if (outcome) terminal = outcome;
         if (event.type === "steering_applied" && event.steerIds.length > 0) {
           const applied = new Set(event.steerIds);
           for (const id of event.steerIds) this.settledSteerIds[channel].add(id);
@@ -1579,11 +1585,6 @@ export class NodeBridge {
             });
           }
         }
-        if (status) {
-          terminalStatus = status;
-          terminalReason = event.type === "done" ? event.reason : undefined;
-          replyReplaced = event.type === "done" ? event.replyReplaced : undefined;
-        }
       }
     } finally {
       // 取消后该轮已被 closeTurn 定格，迟到的文本不再写入。
@@ -1598,7 +1599,7 @@ export class NodeBridge {
 
     if (signal.aborted) return null;
 
-    return terminalStatus ? { status: terminalStatus, reason: terminalReason, replyReplaced } : null;
+    return terminal;
   }
 
   private reportTerminalStatus(

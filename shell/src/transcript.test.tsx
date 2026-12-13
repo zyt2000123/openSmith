@@ -352,7 +352,7 @@ test("file comparisons and undo previews render signed rows even when the file c
     path: "notes.md",
     status: "ready" as const,
     reason: "",
-    diff: "--- original\n+++ current\n@@ -1,2 +1,2 @@\n-before\n+after\n " + String.fromCharCode(96).repeat(3),
+    diff: ["--- original", "+++ current", "@@ -1,2 +1,2 @@", "-before", "+after", " ```"].join("\n"),
   };
   const files = [file, { ...file, path: "second.md" }];
   const texts = [

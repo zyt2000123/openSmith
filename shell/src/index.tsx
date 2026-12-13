@@ -55,6 +55,7 @@ import {
   setupFieldAt,
   setupFieldLabel,
   setupFields,
+  setupRequirement,
 } from "./setup.js";
 import {
   filterSkillMentions,
@@ -481,6 +482,20 @@ function SkillMentionMenu({ items, selectedIndex }: { items: SkillSummary[]; sel
   );
 }
 
+function WelcomeMessages({ notice }: { notice: AppStore["welcomeNotice"] }) {
+  const recent = useS((state) =>
+    state.panel === "welcome" && !state.currentSession && state.activeChannel === "main"
+      ? state.projectRuns?.[0]
+      : null,
+  );
+  return (
+    <>
+      {recent ? <LastProjectTask item={recent} /> : null}
+      {notice ? <Text color={notice.tone === "error" ? ERROR : MUTED}>{notice.text}</Text> : null}
+    </>
+  );
+}
+
 function ShellContent({
   mode,
   panel,
@@ -512,7 +527,6 @@ function ShellContent({
   const projectRunIndex = useS((state) => state.projectRunIndex);
   const projectRunsError = useS((state) => state.projectRunsError);
   const runView = useS((state) => state.runView);
-  const showRecent = useS((state) => !state.currentSession && state.activeChannel === "main");
   if (mode === "boot") {
     return (
       <Box>
@@ -542,8 +556,7 @@ function ShellContent({
 
   return (
     <>
-      {panel === "welcome" && showRecent && projectRuns?.[0] ? <LastProjectTask item={projectRuns[0]} /> : null}
-      {welcomeNotice ? <Text color={welcomeNotice.tone === "error" ? ERROR : MUTED}>{welcomeNotice.text}</Text> : null}
+      <WelcomeMessages notice={welcomeNotice} />
       {panel === "skill-actions" ? <SkillActionsPanel /> : null}
       {panel === "skills" ? <SkillsPanel /> : null}
       {panel === "skill-toggle" ? <SkillTogglePanel /> : null}
@@ -1023,23 +1036,15 @@ async function submitChat(
 async function submitSetup(
   value: string,
   activeField: ReturnType<typeof setupFieldAt>,
-  configHasApiKey: boolean,
   setupIndex: number,
   setupFlow: AppStore["setupFlow"],
 ): Promise<void> {
   const state = getState();
   if (activeField === "save") {
     const draft = state.setupDraft;
-    const effective = state.config?.effective;
-    if (
-      (!draft.base_url.trim() && (!effective || effective.missing.includes("base_url"))) ||
-      (!draft.model.trim() && (!effective || effective.missing.includes("model")))
-    ) {
-      state.set({ statusLine: "Base URL and model required." });
-      return;
-    }
-    if (!draft.api_key.trim() && !configHasApiKey) {
-      state.set({ statusLine: "API key required." });
+    const required = setupRequirement(draft, state.config);
+    if (required) {
+      state.set({ statusLine: required });
       return;
     }
     try {
@@ -1209,22 +1214,9 @@ function SmithApp() {
   );
   const handleSetupSubmit = useCallback(
     (value: string) => {
-      void submitSetup(
-        value,
-        activeSetupField,
-        Boolean(config?.effective?.has_api_key || config?.has_api_key || config?.routes?.interactive?.has_api_key),
-        setupIndex,
-        setupFlow,
-      );
+      void submitSetup(value, activeSetupField, setupIndex, setupFlow);
     },
-    [
-      activeSetupField,
-      config?.effective?.has_api_key,
-      config?.has_api_key,
-      config?.routes?.interactive?.has_api_key,
-      setupFlow,
-      setupIndex,
-    ],
+    [activeSetupField, setupFlow, setupIndex],
   );
 
   useShellInput({

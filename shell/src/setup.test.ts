@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { LlmConfig } from "./api.js";
-import { buildLlmConfigInput, createSetupDraft, INITIAL_SETUP_FIELDS, SETUP_FIELDS, setupFieldLabel } from "./setup.js";
+import {
+  buildLlmConfigInput,
+  createSetupDraft,
+  INITIAL_SETUP_FIELDS,
+  SETUP_FIELDS,
+  setupFieldLabel,
+  setupRequirement,
+} from "./setup.js";
 import type { SetupDraft } from "./store.js";
 
 function draft(overrides: Partial<SetupDraft> = {}): SetupDraft {
@@ -218,6 +225,16 @@ test("effective environment values never enter an editable draft or a model-only
   assert.equal(restored.model, "");
   assert.equal(restored.api_key, "");
   assert.equal(restored.base_url, "");
+  assert.equal(setupRequirement(restored, config), null);
+  assert.ok(config.effective);
+  const missingKey: LlmConfig = {
+    ...config,
+    has_api_key: true,
+    effective: { ...config.effective, has_api_key: false, missing: ["api_key"], configured: false },
+  };
+  assert.equal(setupRequirement(restored, missingKey), "API key required.");
+  assert.equal(setupRequirement({ ...restored, interactive_api_key: "replacement" }, missingKey), null);
+  assert.equal(setupRequirement(restored, null), "Base URL and model required.");
   for (const flow of ["initial", "advanced"] as const) {
     assert.deepEqual(buildLlmConfigInput(restored, flow, config), {});
     assert.deepEqual(buildLlmConfigInput({ ...restored, model: "chosen" }, flow, config), { model: "chosen" });

@@ -1,6 +1,6 @@
 # 44 · Shell 终端 UI
 
-> Shell 使用 Ink/React 渲染主会话与旁路会话，处理 SSE、项目任务恢复、诊断和后端进程管理。`shell/src/` 约有 13.4k 行非测试 TypeScript，含测试约 20.6k 行。
+> Shell 使用 Ink/React 渲染主会话与旁路会话，处理 SSE、项目任务恢复、诊断和后端进程管理。`shell/src/` 约有 13.4k 行非测试 TypeScript，含测试约 20.7k 行。
 > **适合**：要改终端体验的人；想知道"为什么终端 UI 也需要 zustand 和 epoch"的人。
 
 ---
@@ -47,17 +47,17 @@
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `bridge.ts` | 1672 | 前后端桥接：命令分发（含 `/undo`）、`/side` 与 Steering 编排、流式消费、状态写入 |
-| `index.tsx` | 1411 | 根组件、`Static` 管理、面板切换 |
+| `bridge.ts` | 1673 | 前后端桥接：命令分发（含 `/undo`）、`/side` 与 Steering 编排、流式消费、状态写入 |
+| `index.tsx` | 1403 | 根组件、`Static` 管理、面板切换 |
 | `api.ts` | 1515 | HTTP 客户端（含 checkpoints/rewind）、SSE 解析（27 类流事件，含 `tool_output_delta`/`subagent_progress`）、鉴权头 |
 | `store.ts` | 855 | zustand store（含 `main`/`side` 双通道快照与后台流更新） |
 | `transcript-state.ts` | 845 | 会话记录的纯函数状态机（含 `steering` / `elision` 块与工具/子 Agent 实时输出摘要） |
 | `transcript.tsx` | 688 | 会话记录渲染 |
 | `hud.tsx` | 601 | 状态栏与运行进度（含 `TaskBudget` 预算比与 `DroppedActionLedger` 提示） |
-| `input.ts` | 530 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
+| `input.ts` | 536 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
 | `commands.ts` | 517 | 24 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
 | `dev-server.ts` | 478 | 后端进程生命周期 |
-| `setup.ts` | 439 | 首次配置向导 |
+| `setup.ts` | 450 | 首次配置向导 |
 | `smith-ui-schema.ts` | 391 | 结构化 UI 的 schema 校验 |
 | `doctor.ts` | 316 | `smith doctor` CLI 与 `/doctor` TUI 诊断展示 |
 | `markdown-table.tsx` | 285 | 表格渲染 |
@@ -1173,7 +1173,7 @@ flowchart LR
 
 ## 13. 测试
 
-`shell/src` 里测试代码约 7.2k 行。主要覆盖以下路径。
+`shell/src` 里测试代码约 7.3k 行。主要覆盖以下路径。
 
 | 测试 | 覆盖 |
 |---|---|
