@@ -7,7 +7,7 @@ import Spinner from "ink-spinner";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 
-import type { PendingApproval, SkillSummary } from "./api.js";
+import { type PendingApproval, projectCwd, type SkillSummary } from "./api.js";
 import { approvalDetails, approvalReason, approvalSummary, approvalTitle } from "./approval.js";
 import { NodeBridge } from "./bridge.js";
 import type { CodeHighlighter } from "./code-block.js";
@@ -42,7 +42,7 @@ import { MultiSelectList } from "./multi-select-list.js";
 import { PanelContainer } from "./panel-container.js";
 import { GHOST_BUDDY, HERO_HINTS, SMITH_LOGO } from "./presentation.js";
 import type { QueuedMessage } from "./queue.js";
-import { RunExplorerPanel } from "./run-panel.js";
+import { LastProjectTask, RunExplorerPanel } from "./run-panel.js";
 import { sanitizeTerminalText } from "./sanitize.js";
 import {
   buildLlmConfigInput,
@@ -74,7 +74,7 @@ import { splitTranscript, type TranscriptEntry, type TranscriptViewMode } from "
 import { useWindowSize } from "./window-size.js";
 
 const SHELL_VERSION = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
-const PROJECT_CWD = path.resolve(process.env.SMITH_PROJECT_CWD?.trim() || process.cwd());
+const PROJECT_CWD = projectCwd();
 
 const store = createAppStore(loadHistory());
 const bridge = new NodeBridge(store);
@@ -508,6 +508,11 @@ function ShellContent({
   active: TranscriptEntry[];
   highlighter?: CodeHighlighter;
 }) {
+  const projectRuns = useS((state) => state.projectRuns);
+  const projectRunIndex = useS((state) => state.projectRunIndex);
+  const projectRunsError = useS((state) => state.projectRunsError);
+  const runView = useS((state) => state.runView);
+  const showRecent = useS((state) => !state.currentSession && state.activeChannel === "main");
   if (mode === "boot") {
     return (
       <Box>
@@ -523,12 +528,21 @@ function ShellContent({
 
   if (panel === "runs") {
     return (
-      <RunExplorerPanel runs={observabilityRuns} health={observabilityHealth} incidents={observabilityIncidents} />
+      <RunExplorerPanel
+        runs={observabilityRuns}
+        health={observabilityHealth}
+        incidents={observabilityIncidents}
+        projectRuns={projectRuns}
+        projectRunIndex={projectRunIndex}
+        projectRunsError={projectRunsError}
+        runView={runView}
+      />
     );
   }
 
   return (
     <>
+      {panel === "welcome" && showRecent && projectRuns?.[0] ? <LastProjectTask item={projectRuns[0]} /> : null}
       {welcomeNotice ? <Text color={welcomeNotice.tone === "error" ? ERROR : MUTED}>{welcomeNotice.text}</Text> : null}
       {panel === "skill-actions" ? <SkillActionsPanel /> : null}
       {panel === "skills" ? <SkillsPanel /> : null}

@@ -568,3 +568,49 @@ test("editing the text outside history browsing changes nothing", () => {
   assert.equal(writes, 0);
   assert.equal(state.historyDraft, "keep-me");
 });
+
+test("project history navigation never edits input or uses a truncated identifier", (t) => {
+  const store = createAppStore();
+  const bridge = new NodeBridge(store);
+  const options = { ...inputOptions(bridge, store), panel: "runs" as const, busy: false };
+  const seen: string[] = [];
+  t.mock.method(bridge, "openProjectRun", async (item: { run_id: string }, action: string) => {
+    seen.push([item.run_id, action].join(" "));
+  });
+  const runIds = ["0123456789abcdef0000000000000000", "0123456789abcdef1111111111111111"];
+  const rows = runIds.map((run_id) => ({
+    run_id,
+    session_id: "s",
+    status: "failed",
+    title: "same prefix",
+    reason: null,
+    updated_at: "now",
+    resumable: true,
+    resume_blocked: null,
+    file_count: 1,
+    conflict_count: 0,
+    edited_count: 0,
+    unavailable_count: 0,
+    verification: "unknown" as const,
+    test_runner: null,
+    test_exit_code: null,
+  }));
+  store.getState().set({ panel: "runs", projectRuns: rows, inputValue: "draft" });
+  routeInput("", { downArrow: true } as Key, options);
+  for (const number of ["1", "2", "3", "t"]) routeInput(number, {} as Key, options);
+  assert.deepEqual(
+    seen,
+    ["changes", "resume", "undo", "trace"].map((action) => [runIds[1], action].join(" ")),
+  );
+  assert.equal(store.getState().inputValue, "draft");
+  routeInput("g", {} as Key, options);
+  assert.equal(store.getState().runView, "all");
+  routeInput("2", {} as Key, options);
+  assert.equal(seen.length, 4);
+  routeInput("g", {} as Key, options);
+  assert.equal(store.getState().runView, "project");
+  routeInput("", escapeKey(), options);
+  assert.equal(store.getState().panel, "chat");
+  routeInput("2", {} as Key, { ...options, panel: "welcome" });
+  assert.equal(seen.length, 4);
+});

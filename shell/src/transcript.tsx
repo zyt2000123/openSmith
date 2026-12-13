@@ -229,7 +229,7 @@ function SystemMessage({
 }) {
   const trimmed = entry.text.trim();
   return (
-    <Box marginBottom={1} paddingLeft={1}>
+    <Box flexDirection="column" marginBottom={1} paddingLeft={1}>
       {trimmed ? (
         <MarkdownMessage text={trimmed} highlighter={highlighter} width={width} />
       ) : (

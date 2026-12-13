@@ -34,7 +34,7 @@ const HELP_TEXT = [
   "- `/config [advanced]` — edit essential or routed LLM config",
   "- `/sessions` — recent sessions",
   "- `/token` — local token usage dashboard",
-  "- `/runs` — recent Agent runs and outcome metrics",
+  "- `/runs` — project tasks · 1 changes · 2 resume · 3 preview undo · g global stats",
   "- `/trace [run-id]` — diagnose the latest run or a specific Run",
   "- `/skills` — inspect or run a standard SKILL.md skill",
   "- `/skill <name> [prompt]` — arm a skill, or run it straight away with a prompt",
@@ -157,7 +157,7 @@ export function buildSlashItems(): SlashItem[] {
       id: "runs",
       title: "/runs",
       command: "/runs",
-      description: "Recent Agent run history.",
+      description: "View project changes, resume tasks, preview undo or inspect global stats.",
       category: "Commands",
     },
     {

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { localAuthHeaders } from "./auth.js";
 import { sanitizeTerminalText, sanitizeUnknownText } from "./sanitize.js";
 import { parseSmithUiPayload, type SmithUiPayload } from "./smith-ui-schema.js";
@@ -179,7 +180,38 @@ export type MemoryMaintenance = {
   last_error?: string | null;
 };
 
+export type ProjectRun = {
+  run_id: string;
+  session_id: string;
+  status: string;
+  title: string;
+  updated_at: string;
+  reason: string | null;
+  resumable: boolean;
+  resume_blocked: string | null;
+  file_count: number;
+  conflict_count: number;
+  edited_count: number;
+  unavailable_count: number;
+  verification: "unknown" | "passed" | "failed";
+  test_runner: string | null;
+  test_exit_code: number | null;
+};
+
+export type RunChanges = {
+  run_id: string;
+  files: Array<{
+    path: string;
+    existed: boolean;
+    status: "ready" | "legacy" | "conflict" | "failed";
+    edited: boolean;
+    diff: string;
+    reason: string;
+  }>;
+};
+
 export type RunState = {
+  resume_blocked?: string | null;
   run_id: string;
   agent_id: string;
   session_id?: string | null;
@@ -672,7 +704,7 @@ export async function listSkills(baseUrl: string): Promise<SkillSummary[]> {
  * can carry their state — it is polled.
  */
 export function projectCwd(): string {
-  return process.env.SMITH_PROJECT_CWD?.trim() || process.cwd();
+  return path.resolve(process.env.SMITH_PROJECT_CWD?.trim() || process.cwd());
 }
 
 export async function fetchMemoryMaintenance(baseUrl: string): Promise<MemoryMaintenance> {
@@ -829,8 +861,36 @@ export async function resolveRunApproval(
   });
 }
 
+export async function listProjectRuns(baseUrl: string, sessionId?: string, limit = 10): Promise<ProjectRun[]> {
+  const query = new URLSearchParams({ working_dir: projectCwd(), limit: String(limit) });
+  if (sessionId) query.set("session_id", sessionId);
+  const rows = await request<ProjectRun[]>(baseUrl, `/api/agent/continuity?${query}`, {
+    timeoutMs: limit === 1 ? 2500 : DEFAULT_REQUEST_TIMEOUT_MS,
+  });
+  return rows.map((row) => ({
+    ...row,
+    title: sanitizeUnknownText(row.title),
+    status: sanitizeUnknownText(row.status),
+    updated_at: sanitizeUnknownText(row.updated_at),
+    reason: sanitizeUnknownText(row.reason) || null,
+    resume_blocked: sanitizeUnknownText(row.resume_blocked) || null,
+    test_runner: sanitizeUnknownText(row.test_runner) || null,
+  }));
+}
+
+export async function getRunChanges(baseUrl: string, runId: string): Promise<RunChanges> {
+  return request<RunChanges>(
+    baseUrl,
+    `/api/agent/runs/${encodeURIComponent(runId)}/changes?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
+}
+
 export async function getRun(baseUrl: string, runId: string): Promise<RunState> {
-  return request<RunState>(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}`);
+  const run = await request<RunState>(
+    baseUrl,
+    `/api/agent/runs/${encodeURIComponent(runId)}?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
+  return { ...run, resume_blocked: sanitizeUnknownText(run.resume_blocked) || null };
 }
 
 export async function deleteSession(
@@ -1448,7 +1508,8 @@ export async function* streamMessage(
 export async function* streamRunResume(
   baseUrl: string,
   runId: string,
-  options: StreamOptions = {},
+  options: StreamOptions & { sessionId?: string } = {},
 ): AsyncGenerator<StreamEvent, void, void> {
-  yield* streamRequest(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}/resume`, undefined, options);
+  const body = options.sessionId ? { session_id: options.sessionId, working_dir: projectCwd() } : undefined;
+  yield* streamRequest(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}/resume`, body, options);
 }

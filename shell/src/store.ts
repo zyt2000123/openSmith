@@ -14,6 +14,7 @@ import type {
   McpServer,
   ObservabilityRun,
   PendingApproval,
+  ProjectRun,
   RunIncident,
   Session,
   SkillSummary,
@@ -150,6 +151,10 @@ export type AppState = {
   lastElision: ContextElision | null;
   tokenStats: TokenStats | null;
   tokenTab: TokenTab;
+  projectRuns: ProjectRun[] | null;
+  projectRunIndex: number;
+  projectRunsError: string | null;
+  runView: "project" | "all";
   observabilityRuns: ObservabilityRun[] | null;
   observabilityHealth: AgentHealth | null;
   observabilityIncidents: RunIncident[] | null;
@@ -542,6 +547,10 @@ export function createAppStore(initialHistory: string[] = []) {
     lastElision: null,
     tokenStats: null,
     tokenTab: "stats",
+    projectRuns: null,
+    projectRunIndex: 0,
+    projectRunsError: null,
+    runView: "project",
     observabilityRuns: null,
     observabilityHealth: null,
     observabilityIncidents: null,

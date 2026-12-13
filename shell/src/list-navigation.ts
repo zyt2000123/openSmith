@@ -2,6 +2,7 @@ export type ListNavigation = "up" | "down" | "pageUp" | "pageDown" | "home" | "e
 
 export const SLASH_MENU_VISIBLE_ITEMS = 8;
 export const SKILLS_PANEL_VISIBLE_ITEMS = 4;
+export const RUNS_PANEL_VISIBLE_ITEMS = 5;
 
 export type CategorizedVisibleListItem<T> = {
   item: T;
