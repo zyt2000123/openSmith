@@ -423,3 +423,39 @@ async def test_explain_unavailable_explicit_skill(case, isolated, name, disabled
     done = await terminal(stream)
     assert done["status"] == "incomplete"
     assert reason in (await case.answers())[-1].lower()
+
+
+@pytest.mark.asyncio
+async def test_config_source_precedence_and_missing_fields(client, isolated, monkeypatch):
+    from common.yaml_utils import save_yaml
+
+    monkeypatch.delenv("AGENTSMITH_LLM_API_KEY")
+    partial = (await client.get("/api/config/llm")).json()
+    assert not partial["configured"]
+    assert partial["effective"]["missing"] == ["api_key"]
+    assert partial["effective"]["connectivity"] == "unchecked"
+    save_yaml(isolated.data_dir / "config.yaml", {"llm": {"api_key": "file-key", "model": "base"}})
+    save_yaml(isolated.agent_dir / "config.yaml", {
+        "llm": {"routes": {"interactive": {"model": "runtime-route", "api_key": "route-key"}}}
+    })
+    response = await client.get("/api/config/llm")
+    assert "route-key" not in response.text and "file-key" not in response.text
+    public = response.json()
+    assert public["model"] == "base"
+    assert public["configured"]
+    assert public["effective"]["sources"]["api_key"] == "runtime.routes.interactive"
+    assert public["effective"]["model"] == resolve_llm_config()["model"] == "runtime-route"
+    saved = await client.post("/api/config/llm", json={"vendor": "Private relay"})
+    assert saved.status_code == 200
+    assert "route-key" not in (isolated.data_dir / "config.yaml").read_text()
+
+
+@pytest.mark.asyncio
+async def test_doctor_checks_effective_settings_without_a_model_request(case, isolated):
+    from engine.sandbox.doctor import run_doctor_async
+
+    report = await run_doctor_async(cwd=case.root, data_dir=isolated.data_dir, run_probes=False, check_llm=True)
+    check = next(item for item in report.checks if item.id == "llm.config")
+    assert check.status == "pass"
+    assert "environment" in check.summary
+    assert "test-placeholder-only" not in str(report.to_dict())

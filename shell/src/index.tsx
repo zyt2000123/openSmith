@@ -43,6 +43,7 @@ import { PanelContainer } from "./panel-container.js";
 import { GHOST_BUDDY, HERO_HINTS, SMITH_LOGO } from "./presentation.js";
 import type { QueuedMessage } from "./queue.js";
 import { RunExplorerPanel } from "./run-panel.js";
+import { sanitizeTerminalText } from "./sanitize.js";
 import {
   buildLlmConfigInput,
   fieldValue,
@@ -179,6 +180,13 @@ function SetupPanel() {
       }
     >
       <Box flexDirection="column" marginTop={1}>
+        {config?.effective ? (
+          <Text color={MUTED}>
+            {sanitizeTerminalText(
+              `Active model · ${config.effective.model || "missing"} (${config.effective.sources.model}) · key ${config.effective.sources.api_key} · connection untested`,
+            )}
+          </Text>
+        ) : null}
         {fields.map((field) => (
           <Text key={field} color={field === activeField ? ACCENT : INFO}>
             {field === activeField ? ">" : " "}{" "}
@@ -812,7 +820,10 @@ function ShellFooter(props: ShellFooterProps) {
       ) : null}
       <FooterInput {...props} />
       <StatusHud
-        model={props.selectedModelProfile || props.config?.model || "-"}
+        model={
+          props.selectedModelProfile ||
+          sanitizeTerminalText(props.config?.effective?.model || props.config?.model || "-")
+        }
         projectName={path.basename(PROJECT_CWD)}
         cwd={PROJECT_CWD}
         baseUrl={props.baseUrl}
@@ -1005,8 +1016,12 @@ async function submitSetup(
   const state = getState();
   if (activeField === "save") {
     const draft = state.setupDraft;
-    if (!draft.vendor.trim() || !draft.base_url.trim() || !draft.model.trim()) {
-      state.set({ statusLine: "Supplier name, base URL, and model required." });
+    const effective = state.config?.effective;
+    if (
+      (!draft.base_url.trim() && (!effective || effective.missing.includes("base_url"))) ||
+      (!draft.model.trim() && (!effective || effective.missing.includes("model")))
+    ) {
+      state.set({ statusLine: "Base URL and model required." });
       return;
     }
     if (!draft.api_key.trim() && !configHasApiKey) {
@@ -1024,7 +1039,7 @@ async function submitSetup(
 
   const draft =
     activeField === "provider"
-      ? setProvider(state.setupDraft, value)
+      ? setProvider(state.setupDraft, value, state.config)
       : setSetupField(state.setupDraft, activeField, value);
   if (!draft) {
     state.set({ statusLine: "Must be openai or anthropic." });
@@ -1183,12 +1198,19 @@ function SmithApp() {
       void submitSetup(
         value,
         activeSetupField,
-        Boolean(config?.has_api_key || config?.routes?.interactive?.has_api_key),
+        Boolean(config?.effective?.has_api_key || config?.has_api_key || config?.routes?.interactive?.has_api_key),
         setupIndex,
         setupFlow,
       );
     },
-    [activeSetupField, config?.has_api_key, config?.routes?.interactive?.has_api_key, setupFlow, setupIndex],
+    [
+      activeSetupField,
+      config?.effective?.has_api_key,
+      config?.has_api_key,
+      config?.routes?.interactive?.has_api_key,
+      setupFlow,
+      setupIndex,
+    ],
   );
 
   useShellInput({

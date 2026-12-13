@@ -192,3 +192,34 @@ test("setup rejects a provider that only exists on Object.prototype", () => {
     assert.throws(() => buildLlmConfigInput(draft({ provider }), "initial"), /Compatible protocol/);
   }
 });
+
+test("effective environment values never enter an editable draft or a model-only patch", () => {
+  const config: LlmConfig = {
+    configured: true,
+    provider: "openai",
+    model: "",
+    base_url: "",
+    has_api_key: false,
+    max_output_tokens: null,
+    models: {},
+    routes: {},
+    timeout_profiles: {},
+    effective: {
+      provider: "anthropic",
+      model: "env-only",
+      has_api_key: true,
+      missing: [],
+      connectivity: "unchecked",
+      configured: true,
+      sources: { provider: "environment", model: "environment", api_key: "environment", base_url: "environment" },
+    },
+  };
+  const restored = createSetupDraft(config);
+  assert.equal(restored.model, "");
+  assert.equal(restored.api_key, "");
+  assert.equal(restored.base_url, "");
+  for (const flow of ["initial", "advanced"] as const) {
+    assert.deepEqual(buildLlmConfigInput(restored, flow, config), {});
+    assert.deepEqual(buildLlmConfigInput({ ...restored, model: "chosen" }, flow, config), { model: "chosen" });
+  }
+});

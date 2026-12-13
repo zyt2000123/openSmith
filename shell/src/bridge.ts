@@ -467,7 +467,9 @@ export class NodeBridge {
           setupDraft,
           setupIndex: 0,
           inputValue: fieldValue(setupDraft, setupFieldAt(0, "initial")),
-          statusLine: "Run the initial setup to wake Smith up.",
+          statusLine: config.effective?.missing.length
+            ? `Complete the missing settings · ${config.effective.missing.join(", ")}`
+            : "Run the initial setup to wake Smith up.",
         });
         return;
       }
@@ -774,12 +776,10 @@ export class NodeBridge {
 
     this.s.set({ busy: true, inputLocked: true, statusLine: "Updating model configuration…" });
     try {
-      const saved = await setLlmConfig(baseUrl, {
-        provider: config.provider,
-        base_url: config.base_url,
-        model: target === "primary" ? modelId : config.model,
-        ...(target === "review" ? { routes: { gate: { model: modelId } } } : {}),
-      });
+      const saved = await setLlmConfig(
+        baseUrl,
+        target === "primary" ? { model: modelId } : { routes: { gate: { model: modelId } } },
+      );
       this.s.set({
         config: saved,
         modelPicker: null,
@@ -813,9 +813,6 @@ export class NodeBridge {
     this.s.set({ busy: true, inputLocked: true, statusLine: `Adding model profile ${name}…` });
     try {
       const saved = await setLlmConfig(baseUrl, {
-        provider: config.provider,
-        base_url: config.base_url,
-        model: config.model,
         models: { [name]: { model: modelId } },
       });
       const action = config.models[name] ? "Updated" : "Added";
@@ -1419,7 +1416,9 @@ export class NodeBridge {
       // the previous turn on transport errors too, without reviving approval UI.
       const current = this.s.getChannelState("main");
       if (
-        saved && current && saved.session?.id === current.session?.id &&
+        saved &&
+        current &&
+        saved.session?.id === current.session?.id &&
         (terminal?.status !== "completed" || terminal.replyReplaced === false)
       ) {
         this.s.updateChannel("main", {

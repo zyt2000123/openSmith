@@ -45,7 +45,8 @@ def _config_paths() -> tuple[Path, Path, Path]:
 # any level are still picked up because the fingerprint changes.  Environment
 # overrides (AGENTSMITH_LLM_*) are the lowest-precedence layer and are part of
 # the fingerprint so a change invalidates the cache.
-_BASE_MERGE_CACHE: tuple[tuple[object, ...], dict[str, Any]] | None = None
+_ConfigLayers = dict[str, dict[str, Any]]
+_BASE_MERGE_CACHE: tuple[tuple[object, ...], dict[str, Any], _ConfigLayers] | None = None
 
 _ENV_LLM_KEYS = (
     ("AGENTSMITH_LLM_API_KEY", "api_key"),
@@ -75,35 +76,33 @@ def _file_fingerprint(path: Path) -> tuple[str, int, int]:
         return (str(path), 0, 0)
 
 
-def _merged_base_config() -> dict[str, Any]:
-    """Merge env/platform/seed/runtime config levels, cached until something changes."""
+def _config_layers(platform_path: Path | None = None) -> tuple[dict[str, Any], _ConfigLayers]:
+    """Cache the merged settings and their layers as a single snapshot."""
     global _BASE_MERGE_CACHE
     data_dir, smith_profile_dir, agent_dir = _config_paths()
+    if platform_path is not None and platform_path.parent != data_dir:
+        agent_dir = platform_path.parent / "agent"
+    files = {
+        "platform": platform_path or data_dir / "config.yaml",
+        "seed": smith_profile_dir / "config.yaml",
+        "runtime": agent_dir / "config.yaml",
+    }
     env = _env_defaults()
-    fingerprint: tuple[object, ...] = (
-        # The loader identity keeps the cache honest when tests replace
-        # load_yaml with a stub; the file fingerprints catch real edits.
-        id(load_yaml),
-        tuple(sorted(env.get("llm", {}).items())),
-        *(
-            _file_fingerprint(path)
-            for path in (
-                data_dir / "config.yaml",
-                smith_profile_dir / "config.yaml",
-                agent_dir / "config.yaml",
-            )
-        ),
+    fingerprint = (
+        id(load_yaml), tuple(sorted(env.get("llm", {}).items())),
+        *(_file_fingerprint(path) for path in files.values()),
     )
-    if _BASE_MERGE_CACHE is not None and _BASE_MERGE_CACHE[0] == fingerprint:
-        return _BASE_MERGE_CACHE[1]
-    merged = merge_configs(
-        env,
-        load_yaml(data_dir / "config.yaml"),
-        load_yaml(smith_profile_dir / "config.yaml"),
-        load_yaml(agent_dir / "config.yaml"),
-    )
-    _BASE_MERGE_CACHE = (fingerprint, merged)
-    return merged
+    cached = _BASE_MERGE_CACHE
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1], cached[2]
+    layers = {"environment": env, **{name: load_yaml(path) for name, path in files.items()}}
+    merged = merge_configs(*layers.values())
+    _BASE_MERGE_CACHE = (fingerprint, merged, layers)
+    return merged, layers
+
+
+def _merged_base_config() -> dict[str, Any]:
+    return _config_layers()[0]
 
 
 class LLMUsage(str, Enum):
@@ -185,12 +184,16 @@ def normalize_legacy_llm_config(llm: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def validate_llm_base_url(value: object) -> str:
-    """Validate the credential-bearing endpoint used by every LLM entry path."""
+def _endpoint_syntax(value: object) -> tuple[str, str]:
+    """Check the URL form offline, without any DNS or model request."""
     if not isinstance(value, str) or not value.strip():
         raise YamlConfigError("LLM base_url must be a non-empty string")
     base_url = value.strip()
-    parsed = urlsplit(base_url)
+    try:
+        parsed = urlsplit(base_url)
+        _ = parsed.port  # validates malformed and out-of-range ports
+    except ValueError as exc:
+        raise YamlConfigError("Invalid LLM base URL") from exc
     if parsed.scheme != "https" or not parsed.hostname:
         raise YamlConfigError("LLM base_url must be an HTTPS URL with a hostname")
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
@@ -199,6 +202,12 @@ def validate_llm_base_url(value: object) -> str:
     if hostname == "localhost" or hostname.endswith(".localhost"):
         raise YamlConfigError("LLM base_url must not target a private or local IP address")
 
+    return base_url, hostname
+
+
+def validate_llm_base_url(value: object) -> str:
+    """Validate the credential-bearing endpoint used by every LLM entry path."""
+    base_url, hostname = _endpoint_syntax(value)
     try:
         addresses = {item[4][0] for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)}
     except socket.gaierror:
@@ -482,8 +491,8 @@ def resolve_llm_config(
 ) -> dict[str, Any]:
     """Return the selected LLM route after merging config levels.
 
-    Configuration files are the only source of route settings.  Levels (lower
-    overrides upper):
+    Later configuration layers override earlier ones:
+      0. Environment: AGENTSMITH_LLM_*
       1. Platform:  ~/.agent-smith/config.yaml
       2. Smith seed: agents/smith/config.yaml
       3. Smith runtime: ~/.agent-smith/agent/config.yaml
@@ -495,9 +504,13 @@ def resolve_llm_config(
     interactive route; the named profile has precedence over the route/base
     model fields while timeout profiles remain shared.
     """
-    selected_usage = _as_usage(usage)
     merged = merge_configs(_merged_base_config(), session_override or {})
+    return _select_route(merged, _as_usage(usage), model_profile)
 
+
+def _select_route(
+    merged: dict[str, Any], selected_usage: LLMUsage, model_profile: str | None
+) -> dict[str, Any]:
     llm = merged.get("llm", merged)
     if not isinstance(llm, dict):
         raise YamlConfigError("LLM configuration must be a mapping")
@@ -528,3 +541,46 @@ def resolve_llm_config(
         selected["vendor"] = llm["vendor"]
     selected["timeout"] = _resolve_timeout(llm, selected_usage, route)
     return selected
+
+def interactive_settings(platform_path: Path | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return private connection settings and a separate, allowlisted status.
+
+    Checking readiness never contacts a relay. Do not send the first mapping
+    to a UI or persist it back into a lower-precedence file.
+    """
+    merged, layers = _config_layers(platform_path)
+    selected = _select_route(merged, LLMUsage.INTERACTIVE, None)
+    fields = ("api_key", "base_url", "model")
+    missing = [k for k in fields if not isinstance(selected.get(k), str) or not selected[k].strip()]
+    sources = {name: "missing" for name in fields}
+    sources["provider"] = "default"
+    # A route override at any layer takes priority over every base value.
+    for routed in (False, True):
+        for source, layer in layers.items():
+            values = _mapping(layer.get("llm"), "LLM configuration")
+            if routed:
+                routes = _mapping(values.get("routes"), "LLM routes")
+                values = _mapping(routes.get("interactive"), "LLM interactive route")
+            for name in sources:
+                if values.get(name) is not None:
+                    sources[name] = source + (".routes.interactive" if routed else "")
+    try:
+        provider = normalize_provider_name(selected.get("provider"))
+    except UnsupportedProviderError:
+        provider = "unsupported"
+        missing.append("provider")
+    if "base_url" not in missing:
+        try:
+            _endpoint_syntax(selected["base_url"])
+        except YamlConfigError:
+            missing.append("base_url")
+    public = {
+        "configured": not missing,
+        "provider": provider,
+        "model": "" if "model" in missing else selected["model"].strip(),
+        "has_api_key": "api_key" not in missing,
+        "missing": missing,
+        "sources": sources,
+        "connectivity": "unchecked",
+    }
+    return selected, public

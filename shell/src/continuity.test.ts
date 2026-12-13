@@ -81,7 +81,6 @@ test("undo reads a preview before applying and reports partial changes by file",
   assert.match(transcript, /conflict · c/);
 });
 
-
 test("a started resume that fails restores the useful reply in the terminal", async (t) => {
   const { store, bridge } = connected();
   t.mock.method(globalThis, "fetch", async (input: string) => {

@@ -340,6 +340,7 @@ class AgentService:
                 run_doctor_async(
                     cwd=cwd,
                     run_probes=run_probes,
+                    check_llm=True,
                     data_dir=common_config.PATHS.data_dir,
                 ),
                 timeout=45.0,

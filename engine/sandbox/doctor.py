@@ -846,36 +846,28 @@ async def _run_live_probes(
     return checks
 
 
-def _check_llm_config(raw_cfg: dict) -> DoctorCheck:
-    """Check configured LLM section (without exposing api_key) when --check-llm is set."""
-    llm = raw_cfg.get("llm")
-    if not isinstance(llm, dict) or not llm:
+def _check_llm_config(config_path: Path) -> DoctorCheck:
+    """Use the same offline, credential-free status as interactive startup."""
+    from engine.llm.model_config import interactive_settings
+
+    try:
+        _, status = interactive_settings(config_path)
+    except (YamlConfigError, ValueError):
         return DoctorCheck(
-            id="llm.config",
-            category="config",
-            status="warn",
-            summary="No LLM configuration found in config.yaml (run /config to set up)",
+            id="llm.config", category="config", status="fail",
+            summary="Invalid model settings", code="LLM_CONFIG_INVALID",
         )
-    routes = llm.get("routes") if isinstance(llm.get("routes"), dict) else {}
-    interactive = routes.get("interactive") if isinstance(routes.get("interactive"), dict) else {}
-    provider = str(interactive.get("provider") or llm.get("provider") or "openai")
-    model = str(interactive.get("model") or llm.get("model") or "")
-    base_url = str(interactive.get("base_url") or llm.get("base_url") or "")
-    has_key = bool(interactive.get("api_key") or llm.get("api_key"))
-    if not (model and base_url and has_key):
+    if not status["configured"]:
         return DoctorCheck(
-            id="llm.config",
-            category="config",
-            status="fail",
-            summary="LLM configuration is incomplete (provider/base_url/model/api_key required)",
+            id="llm.config", category="config", status="fail",
+            summary="Missing or invalid interactive settings: " + ", ".join(status["missing"]),
             code="LLM_CONFIG_INCOMPLETE",
-            remediation="Run `smith` and use `/config` to configure your LLM endpoint.",
+            remediation="Run /config or supply AGENTSMITH_LLM_* settings.",
         )
+    sources = ", ".join(f"{key}={source}" for key, source in status["sources"].items())
     return DoctorCheck(
-        id="llm.config",
-        category="config",
-        status="pass",
-        summary=f"LLM configured (provider={provider}, model={model}, base_url={base_url})",
+        id="llm.config", category="config", status="pass",
+        summary=f"Interactive model configured ({sources}). Connectivity not tested.",
     )
 
 
@@ -978,7 +970,7 @@ async def run_doctor_async(
         )
 
     if check_llm:
-        checks.append(_check_llm_config(raw_cfg))
+        checks.append(await asyncio.to_thread(_check_llm_config, config_path))
 
     checks.append(await asyncio.to_thread(_check_audit_chain, resolved_data))
 

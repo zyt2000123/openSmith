@@ -135,12 +135,15 @@ export function setSetupField(draft: SetupDraft, field: EditableSetupField, valu
   return { ...draft, [field]: value };
 }
 
-export function setProvider(draft: SetupDraft, value: string): SetupDraft | null {
+export function setProvider(draft: SetupDraft, value: string, config: LlmConfig | null = null): SetupDraft | null {
   const provider = value.trim().toLowerCase();
   // hasOwn, not `in`: `in` walks the prototype, so "constructor"/"toString" would pass
   // the check and then read an undefined base_url off Object.prototype.
   if (!Object.hasOwn(PROVIDER_PRESETS, provider)) return null;
 
+  const effective = config?.effective;
+  const inherited = effective && (effective.model || !effective.missing.includes("base_url"));
+  if (provider === draft.provider && (draft.base_url || inherited)) return draft;
   const preset = PROVIDER_PRESETS[provider as keyof typeof PROVIDER_PRESETS];
   return {
     ...draft,
@@ -406,7 +409,31 @@ export function buildLlmConfigInput(
   existingConfig: LlmConfig | null = null,
 ): LlmConfigInput {
   const provider = validateProvider(draft);
-  return flow === "initial"
-    ? buildInitialConfigInput(draft, provider, existingConfig)
-    : buildAdvancedConfigInput(draft, provider);
+  const project = (values: SetupDraft, protocol: string) =>
+    flow === "initial"
+      ? buildInitialConfigInput(values, protocol, existingConfig)
+      : buildAdvancedConfigInput(values, protocol);
+  const input = project(draft, provider);
+  if (!existingConfig?.effective) return input;
+  // Leave inherited fields absent. In particular, submitting a form with
+  // blank inherited model/URL fields must not erase their environment values.
+  const original = createSetupDraft(existingConfig);
+  const baseline = project(original, original.provider);
+  for (const key of Object.keys(input) as Array<keyof LlmConfigInput>) {
+    if (JSON.stringify(input[key]) === JSON.stringify(baseline[key])) delete input[key];
+  }
+  if (input.routes) pruneUnchangedRoutes(input.routes, baseline.routes);
+  return input;
+}
+
+function pruneUnchangedRoutes(routes: NonNullable<LlmConfigInput["routes"]>, baseline: LlmConfigInput["routes"]): void {
+  for (const usage of LLM_USAGES) {
+    const route = routes[usage];
+    const prior = baseline?.[usage];
+    if (!route || !prior) continue;
+    for (const key of Object.keys(route) as Array<keyof LlmRouteInput>) {
+      if (route[key] === prior[key]) delete route[key];
+    }
+    if (!Object.keys(route).length) delete routes[usage];
+  }
 }

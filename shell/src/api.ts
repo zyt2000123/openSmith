@@ -32,6 +32,16 @@ export type LlmTimeoutProfile = Partial<Record<LlmTimeoutField, number>>;
 
 export type LlmConfig = {
   configured: boolean;
+  /** Read only. Never copy these merged values to the settings draft. */
+  effective?: {
+    configured: boolean;
+    provider: string;
+    model: string;
+    has_api_key: boolean;
+    sources: Record<"api_key" | "base_url" | "provider" | "model", string>;
+    missing: string[];
+    connectivity: "unchecked";
+  };
   has_api_key: boolean;
   /** Display-only name of the company or relay serving the model. */
   vendor?: string;
