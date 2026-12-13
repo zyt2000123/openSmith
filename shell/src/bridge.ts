@@ -29,7 +29,9 @@ import {
   listRunIncidents,
   listSessions,
   listSkills,
+  previewRewind,
   promoteSideSession,
+  type RewindPreview,
   type RunDiagnosis,
   type RunImprovementProposal,
   type RunState,
@@ -49,6 +51,7 @@ import {
 import { ensureLocalServer } from "./dev-server.js";
 import { createModelPicker, type ModelPickerTarget } from "./model-picker.js";
 import { MAX_QUEUED_MESSAGES, type QueuedMessage } from "./queue.js";
+import { describePreview, describeRewind } from "./rewind.js";
 import { sanitizeTerminalText } from "./sanitize.js";
 import { createSetupDraft, fieldValue, setupFieldAt } from "./setup.js";
 import { type AppStore, type ChatChannel, createEmptyChannelState, TRANSCRIPT_LIMIT } from "./store.js";
@@ -201,6 +204,7 @@ function applyBatchedStreamEvent(
 }
 
 export class NodeBridge {
+  private undoPreview: { sessionId: string; origin?: string; preview: RewindPreview } | null = null;
   private activeRequests: Record<ChatChannel, AbortController | null> = {
     main: null,
     side: null,
@@ -877,7 +881,7 @@ export class NodeBridge {
         (cp) => `- \`${cp.run_id}\` (${cp.file_count} file${cp.file_count === 1 ? "" : "s"}, ${cp.created_at})`,
       );
       this.s.pushSystemLine(
-        `File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to rewind.`,
+        `File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to preview.`,
       );
       this.s.set({ panel: "chat", statusLine: `${checkpoints.length} checkpoint(s) available.` });
     } catch (error) {
@@ -886,38 +890,65 @@ export class NodeBridge {
     }
   }
 
-  async rewindCurrentSession(runId?: string): Promise<void> {
-    if (this.s.activeChannel === "side") {
-      this.s.set({ statusLine: "Unavailable in side chat. Type /back to return to main first." });
+  async rewindCurrentSession(runId?: string, targetSessionId?: string): Promise<void> {
+    const { baseUrl, currentSession, busy, inputLocked, activeChannel } = this.s;
+    if (busy || inputLocked || activeChannel === "side") {
+      this.s.set({ statusLine: "Return to an idle main chat to preview changes." });
       return;
     }
-    const { baseUrl, currentSession, busy } = this.s;
-    if (busy) {
-      this.s.set({ statusLine: "Wait for the current task to finish before rewinding." });
+    const sessionId = targetSessionId ?? currentSession?.id;
+    if (!sessionId) {
+      this.s.set({ statusLine: "No active session. Select a run with /runs." });
       return;
     }
-    if (!currentSession) {
-      this.s.set({ statusLine: "No active session to rewind." });
-      return;
-    }
+    this.undoPreview = null;
+    this.s.set({ inputLocked: true });
     try {
-      const result = await rewindSession(baseUrl, currentSession.id, runId);
-      if (!result.rewound) {
-        const msg = result.reason || "No checkpoint available to rewind.";
-        this.s.pushSystemLine(`Rewind skipped: ${msg}`, "error");
-        this.s.set({ panel: "chat", statusLine: msg });
+      const preview = await previewRewind(baseUrl, sessionId, runId);
+      if (!preview.run_id || !preview.preview_token || !preview.files.length) {
+        this.s.set({ panel: "chat", statusLine: "No matching file checkpoint." });
         return;
       }
-      const parts: string[] = [];
-      if (result.restored_files.length > 0) parts.push(`${result.restored_files.length} restored`);
-      if (result.deleted_files.length > 0) parts.push(`${result.deleted_files.length} deleted`);
-      if (result.failed_files.length > 0) parts.push(`${result.failed_files.length} failed`);
-      const detail = parts.length > 0 ? parts.join(", ") : "no files modified";
-      this.s.pushSystemLine(`Rewound run \`${result.run_id ?? "latest"}\`: ${detail}.`);
-      this.s.set({ panel: "chat", statusLine: `Rewound ${result.run_id ?? "latest"} (${detail}).` });
+      this.undoPreview = { sessionId, origin: currentSession?.id, preview };
+      this.s.pushSystemLine(describePreview(preview));
+      this.s.set({ panel: "chat", statusLine: "Preview only. No files changed." });
     } catch (error) {
-      this.s.pushSystemLine(`Rewind failed: ${errorMessage(error)}`, "error");
-      this.s.set({ statusLine: "Rewind failed." });
+      this.s.pushSystemLine(`Preview failed · ${errorMessage(error)}`, "error");
+      this.s.set({ panel: "chat", statusLine: "Could not preview changes." });
+    } finally {
+      this.s.set({ inputLocked: false });
+    }
+  }
+
+  async applyRewind(confirmLegacy = false): Promise<void> {
+    const pending = this.undoPreview;
+    const { currentSession, activeChannel, baseUrl, busy, inputLocked } = this.s;
+    if (activeChannel !== "main" || busy || inputLocked) {
+      this.s.set({ statusLine: "Return to an idle main chat before undoing changes." });
+      return;
+    }
+    if (!pending?.preview.run_id || !pending.preview.preview_token || pending.origin !== currentSession?.id) {
+      this.s.set({ statusLine: "Preview the checkpoint first with /undo." });
+      return;
+    }
+    this.undoPreview = null;
+    this.s.set({ inputLocked: true });
+    try {
+      const result = await rewindSession(
+        baseUrl,
+        pending.sessionId,
+        pending.preview.run_id,
+        pending.preview.preview_token,
+        confirmLegacy,
+      );
+      const { summary, details } = describeRewind(result);
+      this.s.pushSystemLine(details, result.rewound ? undefined : "error");
+      this.s.set({ panel: "chat", statusLine: summary });
+    } catch (error) {
+      this.s.pushSystemLine(`Rewind failed · ${errorMessage(error)}`, "error");
+      this.s.set({ statusLine: "Rewind failed. Preview again with /undo." });
+    } finally {
+      this.s.set({ inputLocked: false });
     }
   }
 

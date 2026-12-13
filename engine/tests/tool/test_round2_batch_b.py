@@ -217,6 +217,7 @@ def test_b1_snapshot_backup_gc_and_lru_cap(
         files.append(f)
         snap.track(str(f), run_id=f"run-{i}")
         f.write_text(f"mod-{i}", encoding="utf-8")
+        snap.record_written(str(f), run_id=f"run-{i}")
 
     # Evicting oldest checkpoint (run-0) should have GC'd its unreferenced backup
     backups = [p for p in snap._backup_dir.iterdir() if p.name != "checkpoints.json"]

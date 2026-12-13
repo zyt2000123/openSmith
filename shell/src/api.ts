@@ -738,11 +738,29 @@ export type RunCheckpoint = {
   files: CheckpointFile[];
 };
 
+export type RewindPreview = {
+  run_id: string | null;
+  preview_token: string | null;
+  files: {
+    path: string;
+    status: "ready" | "legacy" | "conflict" | "failed";
+    action: "restore" | "delete";
+    reason: string;
+    diff: string;
+  }[];
+};
+
+export async function previewRewind(baseUrl: string, sessionId: string, runId?: string): Promise<RewindPreview> {
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+  return request<RewindPreview>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/rewind/preview${query}`);
+}
+
 export type RewindResult = {
   rewound: boolean;
   run_id: string | null;
   restored_files: string[];
   deleted_files: string[];
+  conflict_files: string[];
   failed_files: string[];
   reason: string | null;
 };
@@ -760,13 +778,13 @@ export async function listCheckpoints(
 export async function rewindSession(
   baseUrl: string,
   sessionId: string,
-  runId?: string,
-  signal?: AbortSignal,
+  runId: string,
+  previewToken: string,
+  confirmLegacy: boolean,
 ): Promise<RewindResult> {
   return request<RewindResult>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/rewind`, {
     method: "POST",
-    body: runId ? { run_id: runId } : {},
-    signal,
+    body: { run_id: runId, preview_token: previewToken, confirm_legacy: confirmLegacy },
   });
 }
 

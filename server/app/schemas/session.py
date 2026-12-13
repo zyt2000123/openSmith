@@ -115,6 +115,23 @@ class RunCheckpointOut(BaseModel):
 
 class RewindRequest(BaseModel):
     run_id: str | None = None
+    preview_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    confirm_legacy: bool = False
+
+
+class FilePreview(BaseModel):
+    path: str
+    action: Literal["restore", "delete"]
+    status: Literal["ready", "conflict", "failed", "legacy"]
+    reason: str = ""
+    diff: str = ""
+
+
+class RewindPreview(BaseModel):
+    run_id: str | None = None
+    preview_token: str | None = None
+    files: list[FilePreview]
+    reason: str | None = None
 
 
 class RewindOut(BaseModel):
@@ -122,6 +139,7 @@ class RewindOut(BaseModel):
     run_id: str | None = None
     restored_files: list[str] = Field(default_factory=list)
     deleted_files: list[str] = Field(default_factory=list)
+    conflict_files: list[str] = Field(default_factory=list)
     failed_files: list[str] = Field(default_factory=list)
     reason: str | None = None
 

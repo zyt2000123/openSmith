@@ -786,13 +786,18 @@ class ToolRegistry:
         result: ToolResult | None = None
         try:
             try:
+                checkpoint = None
                 if defn.is_write_tool and defn.path_args:
                     from .snapshot import record_pre_write_snapshot
 
-                    record_pre_write_snapshot(call, defn)
+                    checkpoint = record_pre_write_snapshot(call, defn)
                 content = await self._invoke(func, arguments, defn.timeout_seconds)
                 content_text, redacted_keys = _redact_text(str(content))
                 is_error = _looks_like_tool_error(content_text)
+                if checkpoint and not is_error:
+                    snapshot, run_id, paths = checkpoint
+                    for path in paths:
+                        snapshot.record_written(path, run_id=run_id)
                 result = ToolResult(
                     call_id=call.id,
                     content=content_text,

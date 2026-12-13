@@ -352,3 +352,25 @@ async def test_overlapping_run_prefix_is_ambiguous(case):
     response = await case.client.get("/api/agent/runs/cafebabeee")
     assert response.status_code == 409
     assert "ambiguous" in response.json()["detail"].lower()
+
+@pytest.mark.asyncio
+async def test_preview_masks_credentials_and_refuses_stale_consent(case):
+    from engine.tool.snapshot import get_snapshot
+
+    snap = get_snapshot(case.sid)
+    path = case.root / "notes.txt"
+    path.write_text("old\n")
+    snap.track(str(path), run_id="ab123456789")
+    path.write_text("Bearer sk-example-private-value-123456789\n")
+    snap.record_written(str(path), run_id="ab123456789")
+    base = f"/api/agent/sessions/{case.sid}/rewind"
+    preview = await case.client.get(base + "/preview", params={"run_id": "ab12345678"})
+    assert preview.status_code == 200 and "example-private-value" not in preview.text
+    assert "+old" in preview.json()["files"][0]["diff"]
+    path.write_text("later")
+    result = await case.client.post(
+        base,
+        json={"run_id": preview.json()["run_id"], "preview_token": preview.json()["preview_token"]},
+    )
+    assert result.json()["reason"] == "preview_changed"
+    assert path.read_text() == "later"

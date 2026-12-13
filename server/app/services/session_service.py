@@ -358,6 +358,9 @@ class SessionService:
         session_id: str,
         *,
         run_id: str | None = None,
+        preview: bool = False,
+        preview_token: str | None = None,
+        confirm_legacy: bool = False,
     ) -> dict:
         owned = await self.session_repo.get_owned(session_id, agent_id)
         if owned is None:
@@ -368,7 +371,27 @@ class SessionService:
             snap = get_snapshot(session_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return snap.rewind_run(run_id)
+        if owned.get("session_kind") == "side":
+            raise HTTPException(409, "A side session cannot rewind files")
+        if run_id:
+            ids = [cp["run_id"] for cp in snap.list_checkpoints()]
+            if run_id not in ids:
+                matches = [value for value in ids if value.startswith(run_id)]
+                if len(matches) > 1:
+                    raise HTTPException(409, "Ambiguous checkpoint prefix. Choose a longer run ID.")
+                if matches:
+                    run_id = matches[0]
+        if preview:
+            result = await asyncio.to_thread(snap.preview_run, run_id)
+            for file in result["files"]:
+                file["diff"] = _redact_snapshot_text(file["diff"])
+            return result
+        async with _session_turn_lock(session_id):
+            if STEERING_BROKER.active_run_id(session_id):
+                raise HTTPException(409, "Wait for the current run to finish before rewinding")
+            return await asyncio.to_thread(
+                snap.rewind_run, run_id, preview_token=preview_token, confirm_legacy=confirm_legacy
+            )
 
     async def _cleanup_session_resources(self, session_id: str) -> None:
         from common import config as common_config

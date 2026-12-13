@@ -129,9 +129,9 @@ class AgentService:
     async def list_checkpoints(self, session_id: str):
         return await self.session_service.list_checkpoints(await self._profile_id(), session_id)
 
-    async def rewind_session(self, session_id: str, run_id: str | None = None):
+    async def rewind_session(self, session_id: str, run_id: str | None = None, **options):
         return await self.session_service.rewind_session(
-            await self._profile_id(), session_id, run_id=run_id
+            await self._profile_id(), session_id, run_id=run_id, **options
         )
 
     async def delete_session(

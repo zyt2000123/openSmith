@@ -17,6 +17,7 @@ from ..schemas.session import (
     MessageOut,
     PromoteSideRequest,
     RewindOut,
+    RewindPreview,
     RewindRequest,
     RunCheckpointOut,
     SessionCreate,
@@ -136,6 +137,15 @@ async def list_checkpoints(
     return await svc.list_checkpoints(session_id)
 
 
+@router.get("/sessions/{session_id}/rewind/preview", response_model=RewindPreview)
+async def preview_rewind(
+    session_id: str,
+    run_id: str | None = None,
+    svc: AgentService = Depends(get_agent_service),
+):
+    return await svc.rewind_session(session_id, run_id=run_id, preview=True)
+
+
 @router.post("/sessions/{session_id}/rewind", response_model=RewindOut)
 async def rewind_session(
     session_id: str,
@@ -143,7 +153,7 @@ async def rewind_session(
     svc: AgentService = Depends(get_agent_service),
 ):
     payload = body or RewindRequest()
-    return await svc.rewind_session(session_id, run_id=payload.run_id)
+    return await svc.rewind_session(session_id, **payload.model_dump())
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
