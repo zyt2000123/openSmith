@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from ._files import (
     MEMORY_LAYER_FILES,
     atomic_write_text,
+    interprocess_file_lock,
     contains_injection,
     contains_secret,
     safe_file_in_dir,
@@ -50,6 +51,7 @@ from ._review import (
     _truncate_source,
 )
 from ._snapshot import snapshot_baseline, snapshot_views
+from .projects import context_root, is_project_root, prepare_project_memory
 from .history import append_memory_history, deferred_streak
 from .policy import (
     MemoryPolicy,
@@ -257,7 +259,9 @@ DURABLE_KINDS = {
 }
 
 
-def _entries_for_view(entries: list[dict], view: MemoryViewName) -> list[dict]:
+def _entries_for_view(
+    entries: list[dict], view: MemoryViewName, *, scoped: bool = False,
+) -> list[dict]:
     """Select evidence for a view while remaining compatible with old events."""
     selected: list[dict] = []
     for entry in entries:
@@ -267,7 +271,9 @@ def _entries_for_view(entries: list[dict], view: MemoryViewName) -> list[dict]:
             if scope == "user":
                 selected.append(entry)
         elif view == "durable":
-            if kind in DURABLE_KINDS and (scope == "project" or kind in {"correction", "forget"}):
+            if (scope == "project" and kind in DURABLE_KINDS | {"preference"}) or (
+                not scoped and kind in {"correction", "forget"}
+            ):
                 selected.append(entry)
     return selected
 
@@ -502,18 +508,20 @@ def _commit_view(
     status: str = "written",
     error: str | None = None,
     notes: list[str] | None = None,
+    durable_offset: int | None = None,
 ) -> None:
     validate_rendered_view(policy, view, draft)
     if contains_secret(draft) or contains_injection(draft):
         raise MemoryCompilationError(f"{view} compilation output contains unsafe content")
 
-    target = resolve_view_path(policy, memory_dir.parent, view)
+    root = context_root(memory_dir) if view == "context" else memory_dir.parent
+    target = resolve_view_path(policy, root, view)
     # Capture the pre-existing document once, before the first write on this
     # install creates the repository -- otherwise the state that preceded all
     # memory compilation is in no commit and cannot be restored.  Later writes
     # skip this: the previous post-write commit holds the same bytes, so it
     # would cost two git processes per accepted draft to commit nothing.
-    snapshot_baseline(memory_dir.parent, f"memory: baseline before {view}")
+    snapshot_baseline(root, f"memory: baseline before {view}")
     # Back up what is on disk rather than the caller's ``existing``.  The two
     # differ whenever the accepted view could not be read back in full, and
     # that is exactly when the overwrite is least recoverable -- an empty
@@ -540,12 +548,14 @@ def _commit_view(
         # indistinguishable from one that was never proposed.
         notes=notes,
     )
+    if durable_offset is not None:
+        _write_offset(memory_dir, durable_offset)
     # The audit record lands first: it is the durable trace, while the snapshot
     # is a recovery aid that may legitimately be unavailable.  ``.bak`` holds a
     # single generation, and history stores digests rather than text, so without
     # this two consecutive bad writes lose the last good document for good.
     snapshot_views(
-        memory_dir.parent,
+        root,
         f"memory: {view} ({recorded_status}, rounds={review_rounds})",
     )
 
@@ -565,6 +575,8 @@ def ensure_durable_template(memory_dir: Path) -> bool:
     out = resolve_view_path(policy, memory_dir.parent, "durable")
     if out.is_file():
         return False
+    if is_project_root(memory_dir.parent):
+        prepare_project_memory(memory_dir)
     _commit_view(
         policy,
         "durable",
@@ -609,6 +621,19 @@ def _record_compile_failure(
 # ---------------------------------------------------------------------------
 
 
+def _commit_context(memory_dir: Path, target: Path, existing: str, draft: str,
+                    rounds: int, notes: list[str]) -> None:
+    # Two repositories can finish reviewing the same shared preference document.
+    # Lock only the compare-and-write, never the model call or the evidence log.
+    with interprocess_file_lock(target):
+        if _read_view(target) != existing:
+            raise RuntimeError("Shared context changed during review; retry with fresh context")
+        _commit_view(
+            _MEMORY_POLICY, "context", memory_dir, existing=existing,
+            draft=draft, review_rounds=rounds, notes=notes,
+        )
+
+
 async def compile_context(
     memory_dir: Path,
     llm: "LLMPort",
@@ -633,7 +658,7 @@ async def compile_context(
             _write_offset(memory_dir, scanned_total, "context")
         return False
 
-    target = resolve_view_path(policy, memory_dir.parent, "context")
+    target = resolve_view_path(policy, context_root(memory_dir), "context")
     try:
         existing = _read_view(target)
     except MemoryViewUnreadableError as exc:
@@ -665,14 +690,8 @@ async def compile_context(
             timeout=_DURABLE_REVIEW_TIMEOUT_SECONDS,
         )
         await asyncio.to_thread(
-            _commit_view,
-            policy,
-            "context",
-            memory_dir,
-            existing=existing,
-            draft=draft.document,
-            review_rounds=draft.rounds,
-            notes=draft.notes,
+            _commit_context, memory_dir, target, existing, draft.document,
+            draft.rounds, draft.notes,
         )
     except Exception as exc:
         _record_compile_failure(memory_dir, "context", policy, existing, exc)
@@ -715,7 +734,7 @@ async def compile_durable(
         memory_dir,
         offset=current_offset,
     )
-    entries = _entries_for_view(recent_entries, "durable")
+    entries = _entries_for_view(recent_entries, "durable", scoped=is_project_root(memory_dir.parent))
 
     out = resolve_view_path(policy, memory_dir.parent, "durable")
     fp_file = memory_dir / ".fp_durable"
@@ -772,6 +791,7 @@ async def compile_durable(
             draft=draft.document,
             review_rounds=draft.rounds,
             notes=draft.notes,
+            durable_offset=consumed_through,
         )
     except Exception as exc:
         # No fallback document. Writing an unreviewed extractive merge poisons the
@@ -785,7 +805,6 @@ async def compile_durable(
             )
         raise
 
-    _write_offset(memory_dir, consumed_through)
     _write_fp(fp_file, fp)
     return True
 

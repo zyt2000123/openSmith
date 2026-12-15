@@ -41,12 +41,12 @@ those introduces. openSmith spends it on the single agent instead:
 
 ## What It Does
 
-- **Interactive terminal** — a single rich Ink shell (`smith` + `smith doctor`) with 24 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and `/undo` file checkpoint rewind
-- **Skill-based workflows** — debug, plan, review, or reply directly, chosen per task
+- **Interactive terminal** — a single rich Ink shell (`smith` + `smith doctor`) with 24 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and project history with checkpoint previews
+- **Skill-based workflows** — choose an installed skill with `/skill teach TDD 是什么？` or let Smith route an action request. Explicit choices respect the session identity and disabled skills.
 - **Skill chains** — requirements research, TDD development, and code review run as gated pipelines with automatic node-level ReAct fallback
 - **Real tools & OS sandbox** — 20 built-in tools (eager core schemas + lazy long-tail schemas), sandboxed shell (macOS Seatbelt / Linux `bwrap`) with live stdout/stderr streaming, Git, web search, local credential Vault (`{{vault:NAME}}`), and MCP servers (stdio / streamable HTTP), behind permission levels, session taint tracking, and unified token/wall-clock/USD turn budgets
 - **Isolated sub-agent delegation (opt-in)** — ephemeral `explorer`, `reviewer`, and `implementer` sub-agents with optional detached `git worktree` write isolation and live progress streaming
-- **Persistent memory** — two budget-capped rendered views (`context.md` + `memory/durable.md`) compiled via changesets, three deterministic guards, LLM review, Dream reclamation, and git snapshots
+- **Persistent memory** — two budget-capped rendered views (shared `context.md` and project-specific `memory/durable.md`) compiled via changesets, three deterministic guards, LLM review, Dream reclamation, and git snapshots
 - **Multi-provider LLM** — OpenAI-compatible and Anthropic (with prompt caching breakpoints & signed thinking block handling), routed by use case (`interactive` / `gate` / `background`)
 - **Auditable & regression-tested** — tamper-evident hash chains over audit logs and run traces, diagnostics (`/runs`, `/trace`, `/doctor`), a 26-case deterministic Replay Eval harness, and 4-job GitHub Actions CI
 
@@ -107,6 +107,12 @@ llm:
   model: your-model
 ```
 
+Smith checks the effective interactive model at startup. Environment values are
+defaults. Platform YAML, the built-in profile and the runtime profile can
+override them in that order. The merged `llm.routes.interactive` overrides the
+base fields. `smith doctor` reports the source and missing fields without making
+a model call. The settings editor only writes fields you change.
+
 ### Run
 
 ```bash
@@ -114,12 +120,36 @@ llm:
 smith
 ```
 
+### Continue a project
+
+The welcome screen shows the most recent task for this checkout. Use `/runs`,
+select a task with the arrow keys, then press `1` to compare files, `2` to
+resume, or `3` to preview an undo. Press `t` for the trace and `g` for the
+global history. Viewing a task does not call the model.
+
+- `/resume` checks the latest task in the open session or, after launch, the
+  project. `/resume run <id>` accepts an unambiguous 8–31 character hex prefix
+  or the full ID. A later user turn blocks recovery. An interrupted answer
+  stays in the conversation until a completed retry saves its replacement.
+- `/undo [run-id]` previews file changes. `/undo apply` rechecks the preview
+  and skips conflicting files. Review older checkpoints carefully before
+  using `/undo legacy`, which also applies entries without write fingerprints.
+  Shell commands, Git operations and external actions are outside file undo.
+
 ### Context Files
 
 `~/.agent-smith/SMITH.md` is your user-wide instruction file: it applies to every
 run. A repository's own `.smith/SMITH.md` holds rules that belong to that project
 only. Both are read while a run is assembled, so edits take effect on the next
 request without restarting the backend.
+
+Shared preferences live in `~/.agent-smith/agent/context.md`. A checkout's
+evidence, durable memory and snapshots live under `~/.agent-smith/agent/projects/<key>/`.
+A nested directory shares its Git root. Outside Git, the nearest `.smith/`
+directory anchors a project, with the current directory as the fallback.
+Existing unassigned memory stays in place. For reviewed single-project data,
+see the [migration preview](docs/subsystems/21-记忆系统.md) before starting a
+new conversation in that project.
 
 Inside the shell, `/reload` starts a fresh session while keeping the previous one
 in history, so the next task begins with the current context.
@@ -153,8 +183,8 @@ runtime, so its contract is file shape, not Python types.
 | Infrastructure | `common/` | Paths, YAML config, SQLite connection, audit hash chain, Vault credential store, sensitive rules SSoT. No business logic. |
 | Execution | `engine/` | Agent framework: LLM (Anthropic prompt caching + OpenAI-compatible), ReAct loop (active-turn compaction + read-only batching), pipelines, sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/`bwrap`/doctor + live streaming), observability. No platform knowledge. |
 | Content | `agents/` | Smith's identity seed, pipelines, gates, conditions, sub-agent types, tools, skills, hooks, safety rules. Pure content. |
-| Platform | `server/` | FastAPI app: orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 48 HTTP/SSE endpoints. |
-| Terminal UI | `shell/` | Ink shell (`smith`, `smith doctor`). Dual-channel `/side`, `/undo` checkpoint rewind, steering, live progress, approval cards, auto-starts the backend. |
+| Platform | `server/` | FastAPI app: orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 51 HTTP/SSE endpoints. |
+| Terminal UI | `shell/` | Ink shell (`smith`, `smith doctor`). Dual-channel `/side`, `/runs` task recovery, `/undo` preview and confirmation, steering, live progress, approval cards, auto-starts the backend. |
 
 ---
 
@@ -206,10 +236,10 @@ openSmith/
 │   ├── sandbox/                #   OS isolation (macOS Seatbelt, Linux bwrap), live streaming, preflight, doctor
 │   ├── skill/                  #   Skill discovery, loading, and execution
 │   ├── tool/                   #   Tool registry (eager core + lazy schemas), ledger, FileSnapshot rewind, truncation
-│   ├── tests/                  #   1,419 engine tests + eval/ (26-case deterministic replay eval suite)
+│   ├── tests/                  #   1,501 engine tests + eval/ (26-case deterministic replay eval suite)
 │   └── pyproject.toml
 │
-├── server/                     # Platform layer — FastAPI (48 HTTP/SSE endpoints, 14 services)
+├── server/                     # Platform layer — FastAPI (51 HTTP/SSE endpoints, 15 services)
 │   ├── app/
 │   │   ├── infrastructure/     #     Auth token, SQLite schema, repositories, profile seeding
 │   │   ├── routers/            #     Thin HTTP/SSE endpoints (agent, config, vault)
@@ -218,12 +248,12 @@ openSmith/
 │   │   ├── utils/              #     5-field cron parser
 │   │   └── main.py             #     ASGI entry point
 │   ├── docs/
-│   ├── tests/                  #   280 server tests
+│   ├── tests/                  #   330 server tests
 │   └── pyproject.toml
 │
 ├── shell/                      # Terminal UI — Ink / React (24 slash commands)
 │   ├── bin/smith.js            #   CLI entry point (smith, smith doctor)
-│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 326 tests
+│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 339 tests
 │   ├── scripts/                #   Test runner
 │   ├── biome.json              #   Lint and format configuration
 │   └── package.json
@@ -270,10 +300,10 @@ disagree, the code wins.
 ## Development
 
 ```bash
-cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,419)
+cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,501)
 cd engine && uv run python -m tests.eval.run_eval --mode replay          # Replay eval scorecard (26 cases)
-cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (280)
-cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (326)
+cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (330)
+cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (339)
 python3 docs/check-links.py                                              # Documentation link check
 ```
 

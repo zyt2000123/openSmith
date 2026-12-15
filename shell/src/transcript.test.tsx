@@ -3,6 +3,7 @@ import test from "node:test";
 import { Box, renderToString } from "ink";
 import stringWidth from "string-width";
 
+import { describeChanges, describePreview } from "./rewind.js";
 import { skillPresentation } from "./skill-presentation.js";
 import { BORDER } from "./theme.js";
 import { processingScanSegments, TranscriptEntryView, userMessageBoxProps } from "./transcript.js";
@@ -344,4 +345,35 @@ test("transcript renders fenced diffs with structured line gutters", () => {
   assert.match(output, /@@ -1 \+1 @@/);
   assert.match(output, /│ - const mode = 'old';/);
   assert.match(output, /│ \+ const mode = 'new';/);
+});
+
+test("file comparisons and undo previews render signed rows even when the file contains Markdown fences", () => {
+  const file = {
+    path: "notes.md",
+    status: "ready" as const,
+    reason: "",
+    diff: ["--- original", "+++ current", "@@ -1,2 +1,2 @@", "-before", "+after", " ```"].join("\n"),
+  };
+  const files = [file, { ...file, path: "second.md" }];
+  const texts = [
+    describeChanges({ run_id: "one", files: files.map((item) => ({ ...item, existed: true, edited: false })) }),
+    describePreview({
+      run_id: "two",
+      preview_token: "unused",
+      files: files.map((item) => ({ ...item, action: "restore" })),
+    }),
+  ];
+  for (const text of texts) {
+    const entry = { kind: "system" as const, id: "r", tone: "info" as const, text };
+    const output = renderInTranscriptContainer(
+      <TranscriptEntryView entry={entry} viewMode="compact" terminalColumns={56} />,
+      56,
+    );
+    assert.ok(output.indexOf("notes.md") < output.indexOf("│ - before"));
+    assert.ok(output.indexOf("│ + after") < output.indexOf("second.md"), output);
+    assert.ok(output.indexOf("second.md") < output.lastIndexOf("│ - before"));
+    assert.match(output, /│ - before/);
+    assert.match(output, /│ \+ after/);
+    assert.ok(output.split("\n").every((line) => stringWidth(line) <= 56));
+  }
 });

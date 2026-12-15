@@ -60,6 +60,9 @@ async def test_checkpoints_and_rewind_endpoints(tmp_path: Path, monkeypatch):
         assert snap.track(str(created), run_id="run-100")
         created.write_text("x = 1\n", encoding="utf-8")
 
+        snap.record_written(str(modified), run_id="run-100")
+        snap.record_written(str(created), run_id="run-100")
+
         list_resp = await client.get(f"/api/agent/sessions/{sid}/checkpoints")
         assert list_resp.status_code == 200
         cps = list_resp.json()

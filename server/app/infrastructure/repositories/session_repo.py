@@ -3,7 +3,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from ..database import get_app_db
+from common.database import dedicated_connection
+
+from ..database import get_app_db, message_write_slot
 
 
 class SessionRepo:
@@ -327,18 +329,21 @@ class SessionRepo:
         )
         return dict(rows[0]) if rows else None
 
-    async def get_messages_since(
-        self, session_id: str, message_id: str, limit: int = 20
-    ) -> list[dict]:
-        """Rows strictly after ``message_id`` (by rowid), bounded and ascending."""
-        db = await get_app_db()
-        rows = await db.execute_fetchall(
-            "SELECT * FROM messages WHERE session_id=? AND rowid > "
-            "(SELECT rowid FROM messages WHERE id=? AND session_id=?) "
-            "ORDER BY created_at ASC LIMIT ?",
-            (session_id, message_id, session_id, limit),
+    # Match the original turn and reject any later ordinary user message.
+    # No history window: any number of steering events may intervene.
+    _CURRENT_TURN = """
+        SELECT m.rowid FROM messages m
+        WHERE m.session_id=? AND m.id=? AND m.role='user' AND m.kind='normal'
+        AND NOT EXISTS (
+            SELECT 1 FROM messages newer
+            WHERE newer.session_id=m.session_id AND newer.rowid>m.rowid
+            AND newer.role='user' AND newer.kind='normal'
         )
-        return [dict(r) for r in rows]
+    """
+
+    async def is_current_turn(self, session_id: str, message_id: str) -> bool:
+        db = await get_app_db()
+        return bool(await db.execute_fetchall(self._CURRENT_TURN, (session_id, message_id)))
 
     async def get_messages_before(
         self, session_id: str, message_id: str, limit: int
@@ -366,12 +371,13 @@ class SessionRepo:
         db = await get_app_db()
         mid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
-        await db.execute(
-            "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (mid, session_id, role, content, kind, parent_message_id, now),
-        )
-        await db.commit()
+        async with message_write_slot():
+            await db.execute(
+                "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (mid, session_id, role, content, kind, parent_message_id, now),
+            )
+            await db.commit()
         return {
             "id": mid,
             "session_id": session_id,
@@ -396,26 +402,38 @@ class SessionRepo:
         )
         return [dict(r) for r in rows]
 
-    async def discard_assistant_messages_after_user(
-        self,
-        session_id: str,
-        user_message_id: str,
-    ) -> int:
-        """Remove only the interrupted run's replies, never later conversation turns."""
-        db = await get_app_db()
-        rows = await db.execute_fetchall(
-            "SELECT rowid FROM messages WHERE session_id=? AND id=? AND role='user'",
-            (session_id, user_message_id),
-        )
-        if not rows:
-            return 0
-        cursor = await db.execute(
-            "DELETE FROM messages WHERE session_id=? AND role='assistant' "
-            "AND rowid > ? AND rowid < COALESCE(("
-            "SELECT MIN(rowid) FROM messages WHERE session_id=? AND role='user' "
-            "AND kind='normal' AND rowid > ?"
-            "), 9223372036854775807)",
-            (session_id, rows[0]["rowid"], session_id, rows[0]["rowid"]),
-        )
-        await db.commit()
-        return cursor.rowcount
+    async def replace_interrupted_reply(
+        self, session_id: str, user_message_id: str, content: str
+    ) -> dict:
+        """Swap a partial answer only while its user message is still current.
+
+        An independent connection keeps unrelated request commits out of this
+        transaction. BEGIN IMMEDIATE also serializes the final scope check
+        against an incoming turn on a different connection.
+        """
+        if not content.strip():
+            raise ValueError("Empty replacement reply")
+        mid = uuid.uuid4().hex[:12]
+        now = datetime.now(timezone.utc).isoformat()
+        async with dedicated_connection() as db, message_write_slot():
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                target = await db.execute_fetchall(self._CURRENT_TURN, (session_id, user_message_id))
+                if not target:
+                    raise ValueError("Session has moved beyond the interrupted turn")
+                await db.execute(
+                    "DELETE FROM messages WHERE session_id=? AND role='assistant' AND rowid>?",
+                    (session_id, target[0]["rowid"]),
+                )
+                inserted = await db.execute(
+                    "INSERT INTO messages (id, session_id, role, content, created_at) "
+                    "VALUES (?, ?, 'assistant', ?, ?)",
+                    (mid, session_id, content, now),
+                )
+                if inserted.rowcount != 1:
+                    raise RuntimeError("Replacement reply was not written")
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return {"id": mid, "session_id": session_id, "role": "assistant", "content": content, "created_at": now}

@@ -1115,7 +1115,7 @@ async def _large_transcript_db(
             message_id = f"{session_id}-m{index}"
             role = "user" if index % 2 == 0 else "assistant"
             occurred_at = (
-                f"2026-07-14T{index // 3600:02d}:{index // 60 % 60:02d}:{index % 60:02d}.000000+00:00"
+                f"2026-07-14T{index // 3600 % 24:02d}:{index // 60 % 60:02d}:{index % 60:02d}.000000+00:00"
             )
             messages.append((message_id, session_id, role, "x" * 200, occurred_at))
             estimates.append((session_id, f"message:{message_id}", occurred_at))
@@ -1246,7 +1246,7 @@ async def test_sync_clears_estimates_whose_message_was_discarded(
     """P3 regression: an estimate outlives the message row it was derived from.
 
     Resuming an interrupted run deletes the assistant messages after the resumed
-    user turn (``discard_assistant_messages_after_user``).  The turn-scoped
+    user turn (``replace_interrupted_reply``).  The turn-scoped
     delete reaches an estimate *through* its message row, so once that row is
     gone the estimate can never be matched again: one leaks per resume, and a
     single leftover is enough to mark the whole panel ``estimated``.
@@ -1326,6 +1326,16 @@ class _FailsAfterNExecutes:
             raise aiosqlite.IntegrityError("FOREIGN KEY constraint failed")
         return await self._db.execute(*args, **kwargs)
 
+    async def executemany(self, statement, rows):
+        # Fail inside a real partial batch, not just before its first write.
+        rows = list(rows)
+        remaining = max(self._limit - self.calls, 0)
+        self.calls += len(rows)
+        cursor = await self._db.executemany(statement, rows[:remaining])
+        if len(rows) > remaining:
+            raise aiosqlite.IntegrityError("FOREIGN KEY constraint failed")
+        return cursor
+
 
 @pytest.mark.asyncio
 async def test_backfill_commits_incrementally_instead_of_one_long_transaction(
@@ -1343,11 +1353,8 @@ async def test_backfill_commits_incrementally_instead_of_one_long_transaction(
     part-way leaves its finished batches committed, visible to another
     connection, so the next startup resumes rather than restarts.
 
-    Deliberately not asserted: *which* batch boundary the crash landed after.
-    The commit criterion is a time budget with a row count as a second ceiling,
-    so the boundary moves with how fast the machine is; pinning it to
-    ``_ESTIMATE_COMMIT_INTERVAL`` would turn a slower CI container into a
-    failure while the invariant still held.
+    The batch in flight must roll back. Previously committed batches remain
+    visible to a second connection.
     """
     db_path = tmp_path / "app.db"
     writer = await aiosqlite.connect(str(db_path))
@@ -1362,14 +1369,14 @@ async def test_backfill_commits_incrementally_instead_of_one_long_transaction(
     await writer.executemany(
         "INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, 's1', 'user', 'ask', ?)",
         [
-            (f"m{index}", f"2026-07-14T{index // 3600:02d}:{index // 60 % 60:02d}:{index % 60:02d}+00:00")
+            (f"m{index}", f"2026-07-14T{index // 3600 % 24:02d}:{index // 60 % 60:02d}:{index % 60:02d}+00:00")
             for index in range(total)
         ],
     )
     await writer.commit()
 
     # Two leading statements (the superseded and orphan deletes) precede the
-    # per-message inserts.  The row ceiling puts a boundary at or before 500, so
+    # batched inserts. A committed batch precedes the simulated failure, so
     # dying here always lands after at least one committed batch and before the
     # last one, whichever gate actually fired.
     proxy = _FailsAfterNExecutes(writer, limit=2 + token_stats_module._ESTIMATE_COMMIT_INTERVAL + 17)
@@ -1387,7 +1394,7 @@ async def test_backfill_commits_incrementally_instead_of_one_long_transaction(
     committed = int(rows[0]["n"])
     # Some batches survived the crash (not one transaction over the whole run)
     # and not all of them did (the crash really was mid-backfill).
-    assert 0 < committed < total
+    assert committed == token_stats_module._ESTIMATE_COMMIT_INTERVAL < total
 
     # The next startup picks up exactly what is missing, not the whole transcript.
     async def healthy_provider():
@@ -1403,23 +1410,6 @@ async def test_backfill_commits_incrementally_instead_of_one_long_transaction(
     )
     assert int(rows[0]["n"]) == total
     assert int(rows[0]["distinct_keys"]) == total
-
-
-# A transcript turn, not a token: prose, a code line and a hash, so the
-# tokeniser is billed what a real message costs it rather than what ``'ask'``
-# costs it.  The sibling test above runs on 3-character rows, and at that size
-# a row-counted batch looks bounded no matter how long it actually holds the
-# lock — which is exactly the blind spot this test exists to cover.
-_TRANSCRIPT_TURN_BYTES = 2048
-# 20k turns of that size is the transcript the defect was reported on, and the
-# smallest scale that makes a *row*-counted backfill hold the writer lock past
-# the request path's 5s ``busy_timeout``: measured on the pre-fix loop, one
-# request write waited 5.1s of a 5.7s backfill and failed, while the fixed loop
-# leaves the same write waiting 0.8s.  A smaller transcript only demotes that
-# to "waited 3s and survived", which is the reading that let the regression in.
-# It costs ~7s, most of it the backfill itself — the fix bounds the lock hold,
-# not the total work, so the run is no faster once it passes.
-_TRANSCRIPT_TURNS = 20_000
 
 
 def _transcript_turn(nbytes: int) -> str:
@@ -1453,31 +1443,22 @@ def _transcript_turn(nbytes: int) -> str:
 
 
 @pytest.mark.asyncio
-async def test_startup_backfill_never_locks_out_a_concurrent_request_write() -> None:
-    """A user sending a message during the startup backfill must not lose it.
+@pytest.mark.parametrize(
+    "turns,size,offline",
+    [(20_000, 2048, False), (20_000, 2048, True), (60_000, 80, False)],
+    ids=["long", "offline", "short"],
+)
+async def test_startup_backfill_never_locks_out_a_concurrent_request_write(
+    monkeypatch, turns, size, offline
+) -> None:
+    """Check the foreground writer with slow and fast tokenization.
 
-    The invariant: while ``_sync_token_stats`` runs on its own connection, a
-    request-path ``add_message`` on the shared connection still completes —
-    zero ``OperationalError``, every message on disk.
-
-    Why that needs its own test.  The backfill is a second writer, and SQLite
-    grants the write lock to one connection at a time.  A *row*-counted commit
-    interval bounds how many rows a transaction covers, not how long it holds
-    the lock: the per-row cost is dominated by tokenising the message, so the
-    same 500 rows hold the lock for milliseconds on ``'ask'`` and for most of a
-    second on real turns.  The waiting writer does not win the sub-millisecond
-    gap between one COMMIT and the next INSERT — measured here, it waits out
-    the *whole* backfill — so once the backfill outlasts the 5s
-    ``busy_timeout`` the request's INSERT raises ``database is locked``.  That
-    surfaces to the user as "执行失败", and the turn is lost: the user message
-    never reached the database.
-
-    Both assertions are on semantic facts rather than on how long anything
-    took.  Nothing here asserts a deadline for the backfill, because a deadline
-    can be widened until it stops meaning anything; a lost message and a
-    request that had to queue behind the entire backfill cannot be.
+    Large messages alone hide starvation in the insert phase because the
+    lock-free pricing phase can dominate the total time.
     """
-    turn = _transcript_turn(_TRANSCRIPT_TURN_BYTES)
+    if offline:
+        monkeypatch.setitem(sys.modules, "tiktoken", None)
+    turn = _transcript_turn(size)
     request_db = await get_app_db()  # the one connection every request uses
     try:
         await request_db.execute(
@@ -1493,7 +1474,7 @@ async def test_startup_backfill_never_locks_out_a_concurrent_request_write() -> 
                     turn,
                     f"2026-07-14T{index // 3600 % 24:02d}:{index // 60 % 60:02d}:{index % 60:02d}+00:00",
                 )
-                for index in range(_TRANSCRIPT_TURNS)
+                for index in range(turns)
             ],
         )
         await request_db.commit()
@@ -1527,6 +1508,7 @@ async def test_startup_backfill_never_locks_out_a_concurrent_request_write() -> 
 
         await asyncio.gather(backfill(), keep_sending())
         assert backfill_seconds > 0 and waits
+        print(f"backfill={backfill_seconds:.3f}s max_write={max(waits) * 1000:.2f}ms sent={sent}")
 
         # 1. The request path never saw the lock.
         assert locked_out == []
@@ -1548,15 +1530,8 @@ async def test_startup_backfill_never_locks_out_a_concurrent_request_write() -> 
         #    inside the 5s ``busy_timeout``, where assertion 1 would pass by
         #    luck rather than by the invariant holding.
         #
-        #    The green IS fixture-shaped, though.  A waiting writer never wins
-        #    the sub-millisecond gap between one COMMIT and the next INSERT —
-        #    SQLite's busy handler backs off to 100ms polls — so it queues
-        #    behind the whole INSERT phase, and this passes because 2KB turns
-        #    make the lock-free tokenising phase ~6x that.  Re-shaping towards
-        #    many small messages (measured: 60k x 80B put one write at 2.7s of
-        #    a 3.2s backfill) fails this on current code — that residual is the
-        #    audit's P2-1.  Changing the fixture means re-measuring the two
-        #    phases, not widening the 2x.
+        # The fair writer slot admits a waiting message before the next
+        # estimate batch, independent of tokenization cost.
         assert max(waits) * 2 < backfill_seconds, (
             f"a request write waited {max(waits):.2f}s of a {backfill_seconds:.2f}s "
             f"backfill ({sent} sent); the request path was queued behind it"
@@ -1612,3 +1587,36 @@ async def test_schema_upgrade_adds_the_turn_index_to_a_populated_database() -> N
     await app_schema.ensure_schema(db)
     assert len(await db.execute_fetchall("SELECT id FROM messages")) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_estimates_use_bounded_batches_and_are_idempotent(tmp_path: Path):
+    db = await aiosqlite.connect(":memory:")
+    db.row_factory = aiosqlite.Row
+    await app_schema.ensure_schema(db)
+    await db.execute("INSERT INTO agent_profiles (id, name, role) VALUES ('a', 'Smith', 'assistant')")
+    await db.execute("INSERT INTO sessions (id, agent_id) VALUES ('s', 'a')")
+    await db.executemany(
+        "INSERT INTO messages (id, session_id, role, content) VALUES (?, 's', 'user', 'hello')",
+        [(str(i),) for i in range(300)],
+    )
+    await db.commit()
+    batches = []
+
+    class ObservedConnection:
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+        async def executemany(self, sql, values):
+            rows = list(values)
+            batches.append(len(rows))
+            return await db.executemany(sql, rows)
+
+    async def provider():
+        return ObservedConnection()
+
+    service = TokenStatsService(provider, trace_root=tmp_path)
+    assert await service.sync_from_traces() == 300
+    assert await service.sync_from_traces() == 0
+    assert sum(batches) == 300
+    assert 1 < max(batches) <= 128

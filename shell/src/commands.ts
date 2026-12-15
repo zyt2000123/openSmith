@@ -29,12 +29,12 @@ const HELP_TEXT = [
   "- `/init` — create a project .smith/SMITH.md instruction template",
   "- `/clear` — delete the current session and start fresh",
   "- `/compress` — summarize and persist the active session context",
-  "- `/undo [list|<run-id>]` — list file checkpoints or rewind the latest run's file changes",
+  "- `/undo [list|<run-id>]` — preview changes, then use `/undo apply` to confirm",
   "- `/model` — discover relay models and configure the primary or review model",
   "- `/config [advanced]` — edit essential or routed LLM config",
   "- `/sessions` — recent sessions",
   "- `/token` — local token usage dashboard",
-  "- `/runs` — recent Agent runs and outcome metrics",
+  "- `/runs` — project tasks · 1 changes · 2 resume · 3 preview undo · g global stats",
   "- `/trace [run-id]` — diagnose the latest run or a specific Run",
   "- `/skills` — inspect or run a standard SKILL.md skill",
   "- `/skill <name> [prompt]` — arm a skill, or run it straight away with a prompt",
@@ -94,7 +94,7 @@ export function buildSlashItems(): SlashItem[] {
       id: "undo",
       title: "/undo",
       command: "/undo",
-      description: "List file checkpoints or rewind a run's file changes.",
+      description: "Preview a checkpoint. Use /undo apply to confirm.",
       category: "Commands",
     },
     {
@@ -157,7 +157,7 @@ export function buildSlashItems(): SlashItem[] {
       id: "runs",
       title: "/runs",
       command: "/runs",
-      description: "Recent Agent run history.",
+      description: "View project changes, resume tasks, preview undo or inspect global stats.",
       category: "Commands",
     },
     {
@@ -405,12 +405,16 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   },
   "/undo": async (args, context) => {
     if (args.length > 1) {
-      context.getState().set({ statusLine: "Usage: /undo [list|<run-id>]" });
+      context.getState().set({ statusLine: "Usage: /undo [list|<run-id>|apply|legacy]" });
       return;
     }
     const target = args[0]?.trim();
     if (target === "list" || target === "ls") {
       await context.bridge.listSessionCheckpoints();
+      return;
+    }
+    if (target === "apply" || target === "legacy") {
+      await context.bridge.applyRewind(target === "legacy");
       return;
     }
     await context.bridge.rewindCurrentSession(target || undefined);

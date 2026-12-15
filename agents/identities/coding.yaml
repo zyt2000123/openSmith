@@ -52,5 +52,6 @@ routes:
   - id: code-review
     examples: ["code review", "代码评审", "review this diff"]
     keywords: [code review, 代码评审, 代码审查, review this diff, review since, review 一下, 评审一下, 审阅]
+    excluded_topics: [文章, 文案, 论文, 周报, 作文, 邮件, article, essay]
     pipeline: code-review
     priority: 10

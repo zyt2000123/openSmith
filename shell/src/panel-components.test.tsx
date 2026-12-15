@@ -5,7 +5,7 @@ import { renderToString, Text } from "ink";
 import type { TokenDay } from "./api.js";
 import { MultiSelectList } from "./multi-select-list.js";
 import { PanelContainer } from "./panel-container.js";
-import { RunExplorerPanel } from "./run-panel.js";
+import { LastProjectTask, RunExplorerPanel } from "./run-panel.js";
 import { TabbedPanel } from "./tabbed-panel.js";
 import { planModelsRow, planOverviewRow, planRollingBarChart, TokenStatsPanel } from "./token-panel.js";
 
@@ -254,4 +254,62 @@ test("models row never exceeds the usable width", () => {
     const used = plan.nameWidth + 8 + (plan.showSessions ? 16 : 0);
     assert.ok(used <= Math.max(1, columns - 4), `columns=${columns} used=${used}`);
   }
+});
+
+test("last task and project picker distinguish unavailable proof from a successful command", () => {
+  const item = {
+    run_id: "0123456789abcdef0123456789abcdef",
+    session_id: "s1",
+    status: "incomplete",
+    title: "Repair export",
+    updated_at: "2026-12-13T08:08:00Z",
+    reason: "rate_limited",
+    resumable: true,
+    resume_blocked: null,
+    file_count: 2,
+    conflict_count: 1,
+    edited_count: 1,
+    unavailable_count: 0,
+    verification: "unknown" as const,
+    test_runner: null,
+    test_exit_code: null,
+  };
+  const welcome = stripAnsi(renderToString(<LastProjectTask item={item} />));
+  assert.match(welcome, /Repair export/);
+  assert.match(welcome, /rate.limited/);
+  assert.match(welcome, /1 edited/);
+  assert.match(welcome, /unverified/i);
+  assert.match(welcome, /\/resume/);
+  const picked = stripAnsi(
+    renderToString(
+      <RunExplorerPanel
+        runs={[]}
+        health={null}
+        incidents={null}
+        runView="project"
+        projectRuns={[
+          item,
+          {
+            ...item,
+            run_id: "full-second-id",
+            title: "Next",
+            reason: null,
+            edited_count: 0,
+            conflict_count: 0,
+            verification: "passed",
+            test_runner: "pytest",
+            test_exit_code: 0,
+            resumable: false,
+            resume_blocked: "A newer turn",
+          },
+        ]}
+        projectRunIndex={1}
+      />,
+    ),
+  );
+  assert.match(picked, /full-second-id/);
+  assert.match(picked, /pytest/);
+  assert.match(picked, /exit 0/);
+  assert.match(picked, /A newer turn/);
+  assert.match(picked, /3 preview undo/i);
 });

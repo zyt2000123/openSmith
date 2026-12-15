@@ -786,13 +786,19 @@ class ToolRegistry:
         result: ToolResult | None = None
         try:
             try:
+                checkpoint = None
                 if defn.is_write_tool and defn.path_args:
                     from .snapshot import record_pre_write_snapshot
 
-                    record_pre_write_snapshot(call, defn)
+                    checkpoint = record_pre_write_snapshot(call, defn)
+                previous_result = getattr(environment, "last_result", None)
                 content = await self._invoke(func, arguments, defn.timeout_seconds)
                 content_text, redacted_keys = _redact_text(str(content))
                 is_error = _looks_like_tool_error(content_text)
+                if checkpoint and not is_error:
+                    snapshot, run_id, paths = checkpoint
+                    for path in paths:
+                        snapshot.record_written(path, run_id=run_id)
                 result = ToolResult(
                     call_id=call.id,
                     content=content_text,
@@ -807,6 +813,12 @@ class ToolRegistry:
                 )
                 last_cmd_result = getattr(environment, "last_result", None)
                 if defn.opaque_command:
+                    if tool_name == "shell" and last_cmd_result is not previous_result:
+                        from .verification import command_evidence
+
+                        evidence = command_evidence(call.arguments.get("command"), last_cmd_result)
+                        if evidence is not None:
+                            result.metadata["test_result"] = evidence
                     result.metadata["sandbox_backend"] = (
                         getattr(last_cmd_result, "sandbox_backend", None)
                         or getattr(environment, "backend_id", environment.name)
@@ -875,7 +887,7 @@ class ToolRegistry:
                         result=fallback_result,
                     )
                 except Exception:
-                    logger.warning(
+                    log.warning(
                         "Failed to finalize ledger row for %s (%s)",
                         tool_name,
                         call.id,

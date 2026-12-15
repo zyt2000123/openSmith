@@ -19,6 +19,17 @@ from common.yaml_utils import YamlConfigError, load_yaml
 _LATIN_KEYWORD_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]*$")
 
 
+# A mention or an explicit refusal is not a request to execute a chain.
+# Evaluate clauses separately so "skip X, do Y" can still select Y.
+_NON_ACTION = re.compile(
+    r"(?:不要|不用|无需|别做|不需要|不必|不想|禁止|取消|不做|不进行|不使用|不采用|先别|"
+    r"是什么|什么是|什么意思|如何理解|解释|介绍一下|讲解|科普|的定义|有什么区别|"
+    r"\b(?:what (?:is|are|does)|how (?:does|do|to)|explain|define|describe|"
+    r"do not|don['’]t|skip|avoid|without|no need (?:for|to))\b)"
+)
+_CLAUSE = re.compile(r"[,，。！？?!；;\n]|\b(?:but|instead)\b")
+
+
 IDENTITY_SCHEMA = "agentsmith.identity/v1"
 
 
@@ -35,6 +46,7 @@ class RouteSpec:
     keywords: tuple[str, ...] = ()
     examples: tuple[str, ...] = ()
     priority: int = 0
+    excluded_topics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,7 +134,7 @@ def _parse_route(raw: object, identity_id: str, index: int) -> RouteSpec:
     label = f"identity {identity_id!r}.routes[{index}]"
     if not isinstance(raw, Mapping):
         raise IdentityCatalogError(f"{label} must be a mapping")
-    unknown = set(raw) - {"id", "pipeline", "keywords", "examples", "priority"}
+    unknown = set(raw) - {"id", "pipeline", "keywords", "examples", "priority", "excluded_topics"}
     if unknown:
         raise IdentityCatalogError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
     route_id = _non_empty_string(raw.get("id"), f"{label}.id")
@@ -137,7 +149,8 @@ def _parse_route(raw: object, identity_id: str, index: int) -> RouteSpec:
     # operational intents (for example Git commands) avoid an unrelated
     # multi-skill implementation pipeline while still selecting the identity's
     # normal tools and safety checks.
-    return RouteSpec(route_id, pipeline, keywords, examples, priority)
+    excluded = _string_list(raw.get("excluded_topics"), f"{label}.excluded_topics")
+    return RouteSpec(route_id, pipeline, keywords, examples, priority, excluded)
 
 
 def _parse_identity(path: Path) -> IdentitySpec:
@@ -318,6 +331,12 @@ class IdentityCatalog:
     @staticmethod
     def _score(route: RouteSpec, message: str) -> int:
         normalized = message.casefold()
+        if route.pipeline:
+            normalized = "\n".join(
+                part for part in _CLAUSE.split(normalized)
+                if not _NON_ACTION.search(part)
+                and not any(IdentityCatalog._keyword_hit(topic, part) for topic in route.excluded_topics)
+            )
         score = 0
         for example in route.examples:
             if example.casefold() in normalized:

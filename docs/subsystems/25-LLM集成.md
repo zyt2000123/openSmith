@@ -43,6 +43,17 @@ flowchart TD
 
 ## 2. 配置解析
 
+### 2.0 启动就绪与编辑边界
+
+`engine/llm/model_config.py` 的 `interactive_settings()` 和实际路由共用 `_config_layers()`、`_select_route()`。按环境变量、平台 YAML、内置档案、运行时档案的顺序合并，再由 `routes.interactive` 覆盖同名字段。启动时检查默认交互用途，已选会话的模型档案仍按运行时规则解析。
+
+`GET /api/config/llm` 返回两类信息。
+
+- `configured` 与 `effective` 供欢迎页和诊断使用。后者给出协议、模型、是否有密钥、缺项、各字段来源和 `connectivity=unchecked`。这里仅检查必要字段和地址形式，没有向模型发请求。实际发请求前仍走连接地址校验。
+- 顶层编辑字段属于平台 YAML。设置页只提交用户修改的字段。未输入密钥时保持原配置，不会把环境密钥、继承的地址或模型写回 YAML。
+
+覆盖用例见 `server/tests/test_continuity.py` 和 `shell/src/setup.test.ts`。
+
 ### 2.1 五层合并
 
 见 [02 · 快速上手](../guide/02-快速上手.md) §3.1 的完整图。这里补三个实现细节。

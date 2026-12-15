@@ -179,8 +179,9 @@ async def _persist_runtime_learning(
     learning_signals: list[str] = []
     learner = None
     try:
+        from engine.memory.projects import context_root
         from engine.memory.user_learner import UserPreferenceLearner
-        learner = UserPreferenceLearner(state_dir)
+        learner = UserPreferenceLearner(context_root(state_dir / "memory"))
         learning_signals = await learner.observe(user_message, reply_text)
     except Exception:
         ok = False
@@ -659,7 +660,7 @@ async def _run_events_with_runtime(
     terminal_reason: str | None = None
     terminal_error: dict[str, object] | None = None
     drained = False
-    state_dir: Path | None = None
+    memory_root: Path | None = None
     memory_persist_failed = False
     execution_stage = "runtime_prepare"
     steering_inbox = STEERING_BROKER.open_run(run_id, runtime.session_id)
@@ -696,7 +697,7 @@ async def _run_events_with_runtime(
         s = await prepare_runtime(request, runtime, services)
         await boundary.bind_identity(s.identity.id)
         execution_stage = "agent_execution"
-        state_dir = s.state_dir
+        memory_root = s.memory_dir.parent
         if hasattr(s, "prompt_manifest"):
             await boundary.append_prompt_manifest(s.prompt_manifest)
         guard = FailureLoopGuard()
@@ -739,7 +740,7 @@ async def _run_events_with_runtime(
                 prefix_cache_key=getattr(s, "prefix_cache_key", None),
                 hook_registry=services.hook_registry,
             ):
-                if event.type == EventType.TEXT_DELTA:
+                if event.type == EventType.TEXT_DELTA and not event.data.get("notice"):
                     full_text.append(str(event.data.get("text", "")))
                 elif event.type == EventType.STEERING_APPLIED:
                     items = event.data.get("items")
@@ -810,6 +811,7 @@ async def _run_events_with_runtime(
         failure_text = ExecutionEvent(EventType.TEXT_DELTA, {
             "text": f"⚠️ 执行失败：{type(exc).__name__}（详情见服务端日志）",
         })
+        failure_text.data["notice"] = True
         await boundary.record(failure_text)
         yield failure_text
         failure_event = ExecutionEvent(EventType.FAILED, {
@@ -824,10 +826,24 @@ async def _run_events_with_runtime(
         drained = True
     finally:
         cancellation: asyncio.CancelledError | None = None
+        answer = "".join(full_text)
+        if drained and terminal_status == "completed" and request.commit_reply and answer.strip():
+            # The model has finished, but the run can only be completed once
+            # its final answer is durable. A failed commit remains resumable.
+            try:
+                await request.commit_reply(answer)
+            except asyncio.CancelledError as exc:
+                terminal_status = "cancelled"
+                terminal_reason = "consumer_disconnected"
+                cancellation = exc
+            except Exception:
+                logger.exception("failed to commit completed reply (run=%s)", run_id)
+                terminal_status = "failed"
+                terminal_reason = "reply_persistence_failed"
         if (
             drained
             and not request.ephemeral
-            and state_dir is not None
+            and memory_root is not None
             and terminal_status in {"completed", "incomplete", "failed"}
         ):
             effective_user_message = request.message
@@ -847,7 +863,7 @@ async def _run_events_with_runtime(
                 with generation_context(run_id=run_id, session_id=runtime.session_id):
                     memory_persist_failed = not await asyncio.wait_for(
                         _persist_runtime_learning(
-                            state_dir, effective_user_message, "".join(full_text), had_tools, services,
+                            memory_root, effective_user_message, answer, had_tools, services,
                             terminal_status=terminal_status,
                             terminal_reason=terminal_reason,
                         ),

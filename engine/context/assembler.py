@@ -464,8 +464,17 @@ class PromptAssembler:
         # durable.md is the single project memory view and is injected whole.
         if memory_text is not None:
             durable_memory = self._sanitize_memory_reference(memory_text)
+        elif working_dir is not None and not working_dir.is_dir():
+            # A missing checkout must never opt into standalone legacy memory.
+            durable_memory = ""
         else:
-            memory_dir = agent_dir / "memory"
+            from engine.memory.projects import project_memory_dir
+
+            memory_dir = (
+                project_memory_dir(agent_dir, working_dir)
+                if working_dir is not None
+                else agent_dir / "memory"
+            )
             durable_memory = (
                 self._sanitize_memory_reference(
                     self._read(memory_dir / "durable.md", root=agent_dir)

@@ -19,7 +19,9 @@ from engine.llm.config_fields import (
     ROUTE_STRING_FIELDS,
 )
 from engine.llm.factory import normalize_provider_name
-from engine.llm.model_config import LLMUsage, normalize_legacy_llm_config, validate_llm_base_url
+from engine.llm.model_config import (
+    LLMUsage, interactive_settings, normalize_legacy_llm_config, validate_llm_base_url,
+)
 from engine.llm.contracts import UnsupportedProviderError
 
 
@@ -231,6 +233,12 @@ class ConfigService:
             public[name] = public_profile
         return public
 
+    def _interactive_settings(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            return interactive_settings(self._resolved_config_path())
+        except YamlConfigError as exc:
+            raise HTTPException(422, "Invalid interactive model configuration") from exc
+
     def get_llm_config(self) -> dict[str, Any]:
         cfg = self._load_config()
         llm = self._mapping(cfg.get("llm"), "llm configuration")
@@ -242,12 +250,12 @@ class ConfigService:
         def effective(field: str) -> object:
             return interactive[field] if field in interactive else llm.get(field)
 
-        configured = all(
-            isinstance(effective(field), str) and effective(field).strip()
-            for field in ("api_key", "base_url", "model")
-        )
+        _, status = self._interactive_settings()
         return {
-            "configured": configured,
+            # The top-level editable values continue to belong to the platform
+            # YAML. A read-only projection describes the actual runtime.
+            "configured": status["configured"],
+            "effective": status,
             "has_api_key": bool(llm.get("api_key")),
             "vendor": self._string_or_empty(llm.get("vendor")),
             # Report what the interactive route actually resolves to, not the base
@@ -265,19 +273,12 @@ class ConfigService:
 
     async def list_relay_models(self) -> dict[str, list[str]]:
         """Discover OpenAI-compatible model IDs without exposing relay credentials."""
-        cfg = self._load_config()
-        llm = self._mapping(cfg.get("llm"), "llm configuration")
-        routes = self._mapping(llm.get("routes"), "llm.routes")
-        interactive = self._mapping(routes.get("interactive"), "llm.routes.interactive")
-
-        def effective(field: str) -> object:
-            return interactive[field] if field in interactive else llm.get(field)
-
-        provider = self._string_or_empty(effective("provider")) or "openai"
-        if normalize_provider_name(provider) != "openai":
+        self._load_config()  # same persisted-field validation as the settings UI
+        selected, status = self._interactive_settings()
+        if status["provider"] != "openai":
             self._invalid("Model discovery is available only for OpenAI-compatible protocols")
-        api_key = self._string_or_empty(effective("api_key")).strip()
-        base_url = self._string_or_empty(effective("base_url")).strip().rstrip("/")
+        api_key = self._string_or_empty(selected.get("api_key")).strip()
+        base_url = self._string_or_empty(selected.get("base_url")).strip().rstrip("/")
         if not api_key or not base_url:
             self._invalid("interactive LLM route needs an API key and base URL to list relay models")
         # validate_llm_base_url performs a blocking DNS lookup; run it on a worker

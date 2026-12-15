@@ -16,6 +16,7 @@ import {
   getLlmConfig,
   getObservabilityHealth,
   getRun,
+  getRunChanges,
   getRunDiagnosis,
   getRunImprovementProposal,
   getTokenStats,
@@ -25,11 +26,16 @@ import {
   listMcpServers,
   listMessages,
   listObservabilityRuns,
+  listProjectRuns,
   listRelayModels,
   listRunIncidents,
   listSessions,
   listSkills,
+  type ProjectRun,
+  previewRewind,
+  projectCwd,
   promoteSideSession,
+  type RewindPreview,
   type RunDiagnosis,
   type RunImprovementProposal,
   type RunState,
@@ -49,6 +55,7 @@ import {
 import { ensureLocalServer } from "./dev-server.js";
 import { createModelPicker, type ModelPickerTarget } from "./model-picker.js";
 import { MAX_QUEUED_MESSAGES, type QueuedMessage } from "./queue.js";
+import { describeChanges, describePreview, describeRewind } from "./rewind.js";
 import { sanitizeTerminalText } from "./sanitize.js";
 import { createSetupDraft, fieldValue, setupFieldAt } from "./setup.js";
 import { type AppStore, type ChatChannel, createEmptyChannelState, TRANSCRIPT_LIMIT } from "./store.js";
@@ -154,7 +161,7 @@ function createProvisionalBatcher(emit: (provisionId: string, text: string) => v
 
 type TextBatcher = ReturnType<typeof createTextBatcher>;
 type ProvisionalBatcher = ReturnType<typeof createProvisionalBatcher>;
-type TerminalOutcome = { status: StreamTerminalStatus; reason?: string };
+type TerminalOutcome = { status: StreamTerminalStatus; reason?: string; replyReplaced?: boolean };
 
 export function terminalStatusMessage(status: StreamTerminalStatus, reason?: string): string {
   if (status === "incomplete" && reason === "awaiting_user_input") {
@@ -177,7 +184,7 @@ function applyBatchedStreamEvent(
   messageBatcher: TextBatcher,
   provisionalBatcher: ProvisionalBatcher,
   applyEvent: (event: StreamEvent) => void,
-): StreamTerminalStatus | null {
+): TerminalOutcome | null {
   if (event.type === "message") {
     provisionalBatcher.flush();
     messageBatcher.push(event.text);
@@ -197,10 +204,12 @@ function applyBatchedStreamEvent(
     provisionalBatcher.flush();
   }
   applyEvent(event);
-  return event.type === "done" ? event.status : null;
+  if (event.type !== "done") return null;
+  return { status: event.status, reason: event.reason, replyReplaced: event.replyReplaced };
 }
 
 export class NodeBridge {
+  private undoPreview: { sessionId: string; origin?: string; cwd: string; preview: RewindPreview } | null = null;
   private activeRequests: Record<ChatChannel, AbortController | null> = {
     main: null,
     side: null,
@@ -463,7 +472,9 @@ export class NodeBridge {
           setupDraft,
           setupIndex: 0,
           inputValue: fieldValue(setupDraft, setupFieldAt(0, "initial")),
-          statusLine: "Run the initial setup to wake Smith up.",
+          statusLine: config.effective?.missing.length
+            ? `Complete the missing settings · ${config.effective.missing.join(", ")}`
+            : "Run the initial setup to wake Smith up.",
         });
         return;
       }
@@ -489,7 +500,7 @@ export class NodeBridge {
 
     const agent = await ensureAgentProfile(baseUrl);
     const warnings: string[] = [];
-    const [sessions, skills] = await Promise.all([
+    const [sessions, skills, recent] = await Promise.all([
       listSessions(baseUrl).catch((error: unknown) => {
         warnings.push(`Sessions unavailable: ${errorMessage(error)}`);
         return [];
@@ -498,8 +509,10 @@ export class NodeBridge {
         warnings.push(`Skills unavailable: ${errorMessage(error)}`);
         return [];
       }),
+      listProjectRuns(baseUrl, undefined, 1).catch(() => null),
     ]);
 
+    this.s.set({ projectRuns: recent, projectRunIndex: 0, projectRunsError: null });
     this.s.hydrate({
       agent,
       sessions,
@@ -636,40 +649,68 @@ export class NodeBridge {
     const requestId = ++this.observabilityRequestId;
     this.s.set({
       panel: "runs",
+      runView: "project",
+      projectRuns: null,
+      projectRunIndex: 0,
+      projectRunsError: null,
       observabilityRuns: null,
       observabilityHealth: null,
       observabilityIncidents: null,
-      statusLine: "Loading observability…",
+      statusLine: "Loading project tasks…",
     });
-    try {
-      const [runsResult, healthResult, incidentsResult] = await Promise.allSettled([
-        listObservabilityRuns(baseUrl),
-        getObservabilityHealth(baseUrl),
-        listRunIncidents(baseUrl),
-      ]);
-      if (runsResult.status === "rejected") throw runsResult.reason;
-      if (requestId !== this.observabilityRequestId || this.s.panel !== "runs") return;
-      const observabilityRuns = runsResult.value;
-      const observabilityHealth = healthResult.status === "fulfilled" ? healthResult.value : null;
-      const observabilityIncidents = incidentsResult.status === "fulfilled" ? incidentsResult.value : null;
-      const unavailable = [
-        healthResult.status === "rejected" ? "health" : null,
-        incidentsResult.status === "rejected" ? "incidents" : null,
-      ].filter((value): value is string => value !== null);
-      this.s.set({
-        panel: "runs",
-        observabilityRuns,
-        observabilityHealth,
-        observabilityIncidents,
-        statusLine: `${observabilityRuns.length} recorded run(s) · ${observabilityIncidents?.length ?? 0} incident(s).${
-          unavailable.length ? ` ${unavailable.join(" and ")} unavailable.` : ""
-        }`,
-      });
-    } catch (error) {
-      if (requestId !== this.observabilityRequestId || this.s.panel !== "runs") return;
-      this.s.pushSystemLine(`Run history unavailable: ${errorMessage(error)}`, "error");
-      this.s.set({ panel: "chat", statusLine: "Run history unavailable." });
+    const [project, runs, health, incidents] = await Promise.allSettled([
+      listProjectRuns(baseUrl, undefined, 50),
+      listObservabilityRuns(baseUrl),
+      getObservabilityHealth(baseUrl),
+      listRunIncidents(baseUrl),
+    ]);
+    if (requestId !== this.observabilityRequestId || this.s.panel !== "runs") return;
+    const local = project.status === "fulfilled" ? project.value : [];
+    const next = local.findIndex((item) => item.resumable);
+    this.s.set({
+      projectRuns: local,
+      projectRunIndex: Math.max(0, next),
+      projectRunsError: project.status === "rejected" ? errorMessage(project.reason) : null,
+      observabilityRuns: runs.status === "fulfilled" ? runs.value : [],
+      observabilityHealth: health.status === "fulfilled" ? health.value : null,
+      observabilityIncidents: incidents.status === "fulfilled" ? incidents.value : null,
+      statusLine: `${local.length} project task(s).`,
+    });
+  }
+
+  async openProjectRun(item: ProjectRun, action: "changes" | "resume" | "undo" | "trace"): Promise<void> {
+    this.s.set({ panel: "chat" });
+    if (this.s.activeChannel !== "main" || this.s.busy || this.s.inputLocked || this.s.compressing) {
+      this.s.set({ statusLine: "Return to an idle main chat to inspect or resume a task." });
+      return;
     }
+    this.undoPreview = null;
+    if (action === "trace") return this.showTrace(item.run_id);
+    if (action === "resume") {
+      if (!item.resumable) {
+        this.s.set({ statusLine: item.resume_blocked || "This task cannot be resumed." });
+        return;
+      }
+      return this.resumeRun(item.run_id, item.session_id);
+    }
+    this.s.set({ inputLocked: true, statusLine: "Checking project files…" });
+    try {
+      if (action === "changes") {
+        const changes = await getRunChanges(this.s.baseUrl, item.run_id);
+        this.s.pushSystemLine(describeChanges(changes));
+        this.s.set({ statusLine: "Read-only comparison. Use /runs to preview an undo." });
+        return;
+      }
+      const run = await getRun(this.s.baseUrl, item.run_id);
+      if (run.session_id !== item.session_id || run.run_id !== item.run_id)
+        throw new Error("Task no longer matches its session.");
+    } catch (error) {
+      this.s.set({ statusLine: `Task unavailable · ${errorMessage(error)}` });
+      return;
+    } finally {
+      this.s.set({ inputLocked: false });
+    }
+    return this.rewindCurrentSession(item.run_id, item.session_id);
   }
 
   async showTrace(requestedRunId?: string): Promise<void> {
@@ -770,12 +811,10 @@ export class NodeBridge {
 
     this.s.set({ busy: true, inputLocked: true, statusLine: "Updating model configuration…" });
     try {
-      const saved = await setLlmConfig(baseUrl, {
-        provider: config.provider,
-        base_url: config.base_url,
-        model: target === "primary" ? modelId : config.model,
-        ...(target === "review" ? { routes: { gate: { model: modelId } } } : {}),
-      });
+      const saved = await setLlmConfig(
+        baseUrl,
+        target === "primary" ? { model: modelId } : { routes: { gate: { model: modelId } } },
+      );
       this.s.set({
         config: saved,
         modelPicker: null,
@@ -809,9 +848,6 @@ export class NodeBridge {
     this.s.set({ busy: true, inputLocked: true, statusLine: `Adding model profile ${name}…` });
     try {
       const saved = await setLlmConfig(baseUrl, {
-        provider: config.provider,
-        base_url: config.base_url,
-        model: config.model,
         models: { [name]: { model: modelId } },
       });
       const action = config.models[name] ? "Updated" : "Added";
@@ -877,7 +913,7 @@ export class NodeBridge {
         (cp) => `- \`${cp.run_id}\` (${cp.file_count} file${cp.file_count === 1 ? "" : "s"}, ${cp.created_at})`,
       );
       this.s.pushSystemLine(
-        `File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to rewind.`,
+        `File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to preview.`,
       );
       this.s.set({ panel: "chat", statusLine: `${checkpoints.length} checkpoint(s) available.` });
     } catch (error) {
@@ -886,38 +922,70 @@ export class NodeBridge {
     }
   }
 
-  async rewindCurrentSession(runId?: string): Promise<void> {
-    if (this.s.activeChannel === "side") {
-      this.s.set({ statusLine: "Unavailable in side chat. Type /back to return to main first." });
+  async rewindCurrentSession(runId?: string, targetSessionId?: string): Promise<void> {
+    const { baseUrl, currentSession, busy, inputLocked, activeChannel } = this.s;
+    if (busy || inputLocked || activeChannel === "side") {
+      this.s.set({ statusLine: "Return to an idle main chat to preview changes." });
       return;
     }
-    const { baseUrl, currentSession, busy } = this.s;
-    if (busy) {
-      this.s.set({ statusLine: "Wait for the current task to finish before rewinding." });
+    const sessionId = targetSessionId ?? currentSession?.id;
+    if (!sessionId) {
+      this.s.set({ statusLine: "No active session. Select a run with /runs." });
       return;
     }
-    if (!currentSession) {
-      this.s.set({ statusLine: "No active session to rewind." });
-      return;
-    }
+    this.undoPreview = null;
+    this.s.set({ inputLocked: true });
     try {
-      const result = await rewindSession(baseUrl, currentSession.id, runId);
-      if (!result.rewound) {
-        const msg = result.reason || "No checkpoint available to rewind.";
-        this.s.pushSystemLine(`Rewind skipped: ${msg}`, "error");
-        this.s.set({ panel: "chat", statusLine: msg });
+      const preview = await previewRewind(baseUrl, sessionId, runId);
+      if (!preview.run_id || !preview.preview_token || !preview.files.length) {
+        this.s.set({ panel: "chat", statusLine: "No matching file checkpoint." });
         return;
       }
-      const parts: string[] = [];
-      if (result.restored_files.length > 0) parts.push(`${result.restored_files.length} restored`);
-      if (result.deleted_files.length > 0) parts.push(`${result.deleted_files.length} deleted`);
-      if (result.failed_files.length > 0) parts.push(`${result.failed_files.length} failed`);
-      const detail = parts.length > 0 ? parts.join(", ") : "no files modified";
-      this.s.pushSystemLine(`Rewound run \`${result.run_id ?? "latest"}\`: ${detail}.`);
-      this.s.set({ panel: "chat", statusLine: `Rewound ${result.run_id ?? "latest"} (${detail}).` });
+      this.undoPreview = { sessionId, origin: currentSession?.id, cwd: projectCwd(), preview };
+      this.s.pushSystemLine(describePreview(preview));
+      this.s.set({ panel: "chat", statusLine: "Preview only. No files changed." });
     } catch (error) {
-      this.s.pushSystemLine(`Rewind failed: ${errorMessage(error)}`, "error");
-      this.s.set({ statusLine: "Rewind failed." });
+      this.s.pushSystemLine(`Preview failed · ${errorMessage(error)}`, "error");
+      this.s.set({ panel: "chat", statusLine: "Could not preview changes." });
+    } finally {
+      this.s.set({ inputLocked: false });
+    }
+  }
+
+  async applyRewind(confirmLegacy = false): Promise<void> {
+    const pending = this.undoPreview;
+    const { currentSession, activeChannel, baseUrl, busy, inputLocked } = this.s;
+    if (activeChannel !== "main" || busy || inputLocked) {
+      this.s.set({ statusLine: "Return to an idle main chat before undoing changes." });
+      return;
+    }
+    if (
+      !pending?.preview.run_id ||
+      !pending.preview.preview_token ||
+      pending.origin !== currentSession?.id ||
+      pending.cwd !== projectCwd()
+    ) {
+      this.s.set({ statusLine: "Preview the checkpoint first with /undo." });
+      return;
+    }
+    this.undoPreview = null;
+    this.s.set({ inputLocked: true });
+    try {
+      const result = await rewindSession(
+        baseUrl,
+        pending.sessionId,
+        pending.preview.run_id,
+        pending.preview.preview_token,
+        confirmLegacy,
+      );
+      const { summary, details } = describeRewind(result);
+      this.s.pushSystemLine(details, result.rewound ? undefined : "error");
+      this.s.set({ panel: "chat", statusLine: summary });
+    } catch (error) {
+      this.s.pushSystemLine(`Rewind failed · ${errorMessage(error)}`, "error");
+      this.s.set({ statusLine: "Rewind failed. Preview again with /undo." });
+    } finally {
+      this.s.set({ inputLocked: false });
     }
   }
 
@@ -931,6 +999,7 @@ export class NodeBridge {
       return false;
     }
 
+    this.undoPreview = null;
     clearTerminal();
     this.s.startFreshSession();
     return true;
@@ -953,6 +1022,7 @@ export class NodeBridge {
     }
 
     const { baseUrl, currentSession } = this.s;
+    this.undoPreview = null;
     if (!currentSession) {
       clearTerminal();
       this.s.startFreshSession();
@@ -994,9 +1064,13 @@ export class NodeBridge {
     try {
       const messages = await listMessages(baseUrl, session.id);
       const transcript = limitTranscript(restoreTranscript(messages), TRANSCRIPT_LIMIT);
+      this.undoPreview = null;
       clearTerminal();
       this.s.set({
         currentSession: session,
+        recoverableRunId: null,
+        pendingApproval: null,
+        approvalResolving: false,
         selectedModelProfile: session.model_profile ?? null,
         transcript,
         transcriptEpoch: this.s.transcriptEpoch + 1,
@@ -1028,7 +1102,7 @@ export class NodeBridge {
     }
   }
 
-  async resumeRun(requestedRunId?: string): Promise<void> {
+  async resumeRun(requestedRunId?: string, expectedSessionId?: string): Promise<void> {
     if (this.s.activeChannel === "side") {
       this.s.set({ statusLine: "Unavailable in side chat. Type /back to return to main before recovering a run." });
       return;
@@ -1037,22 +1111,19 @@ export class NodeBridge {
       this.s.set({ statusLine: "Finish the current shell operation before recovering a run." });
       return;
     }
-
-    const runId = requestedRunId ?? this.s.recoverableRunId;
-    if (!runId) {
+    if (!this.s.baseUrl) {
       this.s.set({ statusLine: "No recoverable run is known. Use /resume run <run-id>." });
       return;
     }
-
-    const session = await this.prepareRunRecovery(runId);
-    if (!session) return;
+    const target = await this.prepareRunRecovery(requestedRunId, expectedSessionId);
+    if (!target) return;
 
     const controller = this.startRequest();
     try {
-      await this.streamResumedRun(this.s.baseUrl, runId, controller.signal);
+      await this.streamResumedRun(this.s.baseUrl, target.runId, target.session.id, controller.signal);
       if (controller.signal.aborted) return;
       this.s.closeTurn();
-      await this.refreshSessions(this.s.baseUrl, session, false, controller.signal);
+      await this.refreshSessions(this.s.baseUrl, target.session, false, controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.reportRequestError(error);
     } finally {
@@ -1060,18 +1131,45 @@ export class NodeBridge {
     }
   }
 
-  private async prepareRunRecovery(runId: string): Promise<Session | null> {
-    this.s.set({ inputLocked: true, statusLine: `Checking run ${runId}…` });
-    try {
-      const run = await getRun(this.s.baseUrl, runId);
-      if (!this.isResumableRun(run)) return null;
+  private async latestRecoveryTarget(expected?: string): Promise<ProjectRun | null> {
+    const [latest] = await listProjectRuns(this.s.baseUrl, expected, 1);
+    // Do not silently skip a completed task and start an older session.
+    if (!latest?.resumable || (expected && latest.session_id !== expected)) {
+      this.s.set({ statusLine: latest?.resume_blocked || "No recoverable task here. Use /runs to choose a task." });
+      return null;
+    }
+    return latest;
+  }
 
-      const session = await this.sessionForRun(run, runId);
+  private async prepareRunRecovery(
+    requested?: string,
+    selectedSession?: string,
+  ): Promise<{ session: Session; runId: string } | null> {
+    this.s.set({ inputLocked: true, statusLine: "Checking the original task…" });
+    let runId = requested ?? this.s.recoverableRunId;
+    let expected = requested ? selectedSession : this.s.currentSession?.id;
+    try {
+      if (!runId) {
+        const latest = await this.latestRecoveryTarget(expected);
+        if (!latest) return null;
+        runId = latest.run_id;
+        expected = latest.session_id;
+      }
+      const run = await getRun(this.s.baseUrl, runId);
+      if (expected && run.session_id !== expected) {
+        this.s.set({
+          statusLine: "Recovery target belongs to another session. Use /runs to choose it.",
+          recoverableRunId: null,
+        });
+        return null;
+      }
+      if (!this.isResumableRun(run)) return null;
+      const session = await this.sessionForRun(run, run.run_id);
       if (!session) return null;
       if (this.s.currentSession?.id !== session.id && !(await this.loadSession(session))) return null;
-      return session;
+      return { session, runId: run.run_id };
     } catch (error) {
-      this.s.pushSystemLine(`Could not recover ${runId}: ${errorMessage(error)}`, "error");
+      this.s.pushSystemLine(`Could not recover ${runId || "project task"}: ${errorMessage(error)}`, "error");
       this.s.set({ statusLine: "Run recovery failed. The current session was kept." });
       return null;
     } finally {
@@ -1080,6 +1178,10 @@ export class NodeBridge {
   }
 
   private isResumableRun(run: RunState): boolean {
+    if (run.resume_blocked) {
+      this.s.set({ statusLine: run.resume_blocked });
+      return false;
+    }
     if (!run.session_id) {
       this.s.set({ statusLine: `Run ${run.run_id} is missing its session and cannot be recovered.` });
       return false;
@@ -1264,6 +1366,7 @@ export class NodeBridge {
   }
 
   private startRequest(channel: ChatChannel = this.s.activeChannel): AbortController {
+    this.undoPreview = null;
     const controller = new AbortController();
     this.activeRequests[channel] = controller;
     this.pendingSteers[channel] = [];
@@ -1359,7 +1462,7 @@ export class NodeBridge {
     const terminalStatus = await this.consumeStream(
       streamMessage(baseUrl, session.id, text, {
         skillName,
-        workingDir: process.env.SMITH_PROJECT_CWD?.trim() || process.cwd(),
+        workingDir: projectCwd(),
         signal,
       }),
       signal,
@@ -1368,13 +1471,47 @@ export class NodeBridge {
     this.reportTerminalStatus(terminalStatus, signal, channel);
   }
 
-  private async streamResumedRun(baseUrl: string, runId: string, signal: AbortSignal): Promise<void> {
-    const terminalStatus = await this.consumeStream(
-      this.resetTranscriptWhenResumeStarts(streamRunResume(baseUrl, runId, { signal }), runId),
-      signal,
-      "main",
-    );
-    this.reportTerminalStatus(terminalStatus, signal, "main");
+  private async streamResumedRun(
+    baseUrl: string,
+    runId: string,
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const saved = this.s.getChannelState("main");
+    let terminal: TerminalOutcome | null = null;
+    try {
+      terminal = await this.consumeStream(
+        this.resetTranscriptWhenResumeStarts(streamRunResume(baseUrl, runId, { signal, sessionId }), runId),
+        signal,
+        "main",
+      );
+    } finally {
+      // The streamed retry is tentative until the server commits it. Restore
+      // the previous turn on transport errors too, without reviving approval UI.
+      const current = this.s.getChannelState("main");
+      if (
+        saved &&
+        current &&
+        saved.session?.id === current.session?.id &&
+        (terminal?.status !== "completed" || terminal.replyReplaced === false)
+      ) {
+        this.s.updateChannel("main", {
+          transcript: saved.transcript,
+          toolActivity: saved.toolActivity,
+          turnTokenUsage: saved.turnTokenUsage,
+          tokenUsage: saved.tokenUsage,
+          contextUsage: saved.contextUsage,
+          recoverableRunId: terminal?.status === "completed" ? null : runId,
+          pendingApproval: null,
+          approvalResolving: false,
+        });
+        if (this.s.activeChannel === "main") {
+          clearTerminal();
+          this.s.set({ transcriptEpoch: this.s.transcriptEpoch + 1 });
+        }
+      }
+    }
+    this.reportTerminalStatus(terminal, signal, "main");
   }
 
   private async *resetTranscriptWhenResumeStarts(
@@ -1409,8 +1546,7 @@ export class NodeBridge {
     signal: AbortSignal,
     channel: ChatChannel = this.s.activeChannel,
   ): Promise<TerminalOutcome | null> {
-    let terminalStatus: StreamTerminalStatus | null = null;
-    let terminalReason: string | undefined;
+    let terminal: TerminalOutcome | null = null;
     const messageBatcher = createTextBatcher((batched) =>
       this.s.applyEventForChannel(channel, { type: "message", text: batched }),
     );
@@ -1421,9 +1557,10 @@ export class NodeBridge {
     try {
       for await (const event of events) {
         if (signal.aborted) break;
-        const status = applyBatchedStreamEvent(event, messageBatcher, provisionalBatcher, (next) =>
+        const outcome = applyBatchedStreamEvent(event, messageBatcher, provisionalBatcher, (next) =>
           this.s.applyEventForChannel(channel, next),
         );
+        if (outcome) terminal = outcome;
         if (event.type === "steering_applied" && event.steerIds.length > 0) {
           const applied = new Set(event.steerIds);
           for (const id of event.steerIds) this.settledSteerIds[channel].add(id);
@@ -1448,10 +1585,6 @@ export class NodeBridge {
             });
           }
         }
-        if (status) {
-          terminalStatus = status;
-          terminalReason = event.type === "done" ? event.reason : undefined;
-        }
       }
     } finally {
       // 取消后该轮已被 closeTurn 定格，迟到的文本不再写入。
@@ -1466,7 +1599,7 @@ export class NodeBridge {
 
     if (signal.aborted) return null;
 
-    return terminalStatus ? { status: terminalStatus, reason: terminalReason } : null;
+    return terminal;
   }
 
   private reportTerminalStatus(

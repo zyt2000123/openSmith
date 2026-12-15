@@ -478,7 +478,7 @@ test("resuming a recoverable run replaces the partial reply instead of duplicati
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     calls.push(`${init?.method ?? "GET"} ${url}`);
-    if (url.endsWith("/api/agent/runs/run-1")) {
+    if (new URL(url).pathname.endsWith("/api/agent/runs/run-1")) {
       return new Response(
         JSON.stringify({
           run_id: "run-1",
@@ -545,7 +545,7 @@ test("resuming a run in the current session restarts its counters instead of dou
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith("/api/agent/runs/run-1")) {
+    if (new URL(url).pathname.endsWith("/api/agent/runs/run-1")) {
       return new Response(
         JSON.stringify({
           run_id: "run-1",
@@ -606,7 +606,7 @@ test("a rejected run resume preserves the existing partial reply", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith("/api/agent/runs/run-1")) {
+    if (new URL(url).pathname.endsWith("/api/agent/runs/run-1")) {
       return new Response(
         JSON.stringify({
           run_id: "run-1",

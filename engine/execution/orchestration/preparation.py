@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
@@ -21,6 +21,7 @@ from engine.execution.pipeline.pipeline_context import (
 )
 from engine.execution.pipeline.skill_chain import SkillChain, load_gate_content
 from engine.execution.routing.task_router import route_task
+from engine.memory.projects import prepare_project_memory, project_memory_dir
 from engine.execution.runtime_control import initial_runtime_control_prompt
 from engine.identity import IdentityCatalog, IdentitySpec, RouteDecision
 from engine.safety.eval_guard import EVAL_SENSITIVE_GUIDANCE, detect_eval_sensitive
@@ -61,6 +62,7 @@ class AgentSetup(NamedTuple):
     state_dir: Path
     working_dir: Path
     disabled_skill_names: frozenset[str]
+    memory_dir: Path
 
 
 def merge_request_context(user_message: str, context: str | None) -> str:
@@ -217,21 +219,6 @@ def _route_pending_user_input(
     return RouteDecision(identity, route.id, route.pipeline, score=1_000)
 
 
-def _route_grill_me_entry(
-    request: EngineRequest,
-    catalog: IdentityCatalog,
-) -> RouteDecision | None:
-    """Map the user-visible Matt wrapper to its composed requirements chain."""
-    if request.forced_skill != "grill-me":
-        return None
-    for identity in catalog.identities:
-        for route in identity.routes:
-            if route.id == "requirements-research" and route.pipeline == "requirements-research":
-                return RouteDecision(identity, route.id, route.pipeline, score=1_000)
-    logger.warning("grill-me entry requested but no requirements-research route is configured")
-    return None
-
-
 async def _load_global_sandbox_config(runtime: RuntimeContext) -> SandboxProfileConfig:
     """Load user-level ``sandbox:`` config exclusively from ``~/.agent-smith/config.yaml``.
 
@@ -297,7 +284,10 @@ async def prepare_runtime(
     # Pipelines require a declared, high-confidence intent. A hidden LLM
     # classifier on each keyword miss slowed direct-ReAct turns and could
     # incorrectly start a multi-step workflow.
-    route = route_task(request.message, catalog)
+    route = route_task(
+        request.message, catalog, forced_skill=request.forced_skill,
+        identity_id=request.identity_id if request.forced_skill else None,
+    )
     state_dir = _identity_state_dir(runtime)
     requested_working_dir = request.working_dir or runtime.default_working_dir
     if requested_working_dir is None:
@@ -305,19 +295,9 @@ async def prepare_runtime(
     working_dir = Path(requested_working_dir).expanduser().resolve()
     if not working_dir.is_dir():
         raise ValueError(f"working directory does not exist: {working_dir}")
-    grill_me_route = _route_grill_me_entry(request, catalog)
-    if grill_me_route is not None:
-        route = grill_me_route
-    else:
-        pending_route = _route_pending_user_input(
-            request,
-            runtime,
-            catalog,
-            state_dir,
-            working_dir,
-        )
-        if pending_route is not None:
-            route = pending_route
+    pending_route = _route_pending_user_input(request, runtime, catalog, state_dir, working_dir)
+    if pending_route is not None:
+        route = pending_route
     if route.pipeline_id is None:
         route = RouteDecision(react_identity, "direct", None)
     if (
@@ -360,7 +340,8 @@ async def prepare_runtime(
             and sandbox_profile.default_network == "loopback_only"
         )
     bind_snapshot_tools(services, runtime.session_id)
-    bind_memory_ops_tool(services, state_dir)
+    memory_dir = project_memory_dir(state_dir, working_dir)
+    bind_memory_ops_tool(services, memory_dir.parent)
     bind_todo_tool(services, state_dir, runtime.session_id)
     bind_sensitive_rule_tools(services)
     # Bound before the enabled-tools allowlist is computed: an empty or
@@ -467,10 +448,12 @@ async def prepare_runtime(
     from engine.memory.compile import assemble_memory, ensure_durable_template
 
     try:
-        ensure_durable_template(state_dir / "memory")
+        if not request.ephemeral:
+            prepare_project_memory(memory_dir)
+            await asyncio.to_thread(ensure_durable_template, memory_dir)
     except Exception:
         logger.warning("failed to initialize durable memory template", exc_info=True)
-    memory_text = assemble_memory(state_dir / "memory")
+    memory_text = assemble_memory(memory_dir)
     eval_guidance = (
         EVAL_SENSITIVE_GUIDANCE if detect_eval_sensitive(request.message) else ""
     )
@@ -569,6 +552,7 @@ async def prepare_runtime(
         state_dir=state_dir,
         working_dir=working_dir,
         disabled_skill_names=frozenset(disabled_skills),
+        memory_dir=memory_dir,
     )
 
 

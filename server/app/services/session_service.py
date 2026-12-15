@@ -33,6 +33,7 @@ from engine.llm.observability import generation_context
 from engine.observability.trace_store import _redact_secrets_in_text
 from common.yaml_utils import YamlConfigError
 
+from .continuity_service import ProjectContinuity
 from ..schemas.session import ContextCompressionOut, SessionOut, MessageOut, SteerOut
 from ..infrastructure.repositories.session_repo import SessionRepo
 from ..infrastructure.repositories.agent_profile_repo import AgentProfileRepo
@@ -358,6 +359,9 @@ class SessionService:
         session_id: str,
         *,
         run_id: str | None = None,
+        preview: bool = False,
+        preview_token: str | None = None,
+        confirm_legacy: bool = False,
     ) -> dict:
         owned = await self.session_repo.get_owned(session_id, agent_id)
         if owned is None:
@@ -368,7 +372,37 @@ class SessionService:
             snap = get_snapshot(session_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return snap.rewind_run(run_id)
+        if owned.get("session_kind") == "side":
+            raise HTTPException(409, "A side session cannot rewind files")
+        if run_id:
+            ids = [cp["run_id"] for cp in snap.list_checkpoints()]
+            if run_id not in ids:
+                matches = [value for value in ids if value.startswith(run_id)]
+                if len(matches) > 1:
+                    raise HTTPException(409, "Ambiguous checkpoint prefix. Choose a longer run ID.")
+                if matches:
+                    run_id = matches[0]
+        if preview:
+            result = await asyncio.to_thread(snap.preview_run, run_id)
+            for file in result["files"]:
+                file["diff"] = _redact_snapshot_text(file["diff"])
+            return result
+
+        def apply_rewind() -> dict:
+            result = snap.rewind_run(run_id, preview_token=preview_token, confirm_legacy=confirm_legacy)
+            changed = result["restored_files"] or result["deleted_files"]
+            if changed and self.run_state_store is not None:
+                try:
+                    self.run_state_store.invalidate_verification(result["run_id"], session_id=session_id)
+                except (RunStateError, ValueError, OSError):
+                    # The files are already changed. Still report every outcome.
+                    logger.warning("Cannot clear old test result after rewind", exc_info=True)
+            return result
+
+        async with _session_turn_lock(session_id):
+            if STEERING_BROKER.active_run_id(session_id):
+                raise HTTPException(409, "Wait for the current run to finish before rewinding")
+            return await asyncio.to_thread(apply_rewind)
 
     async def _cleanup_session_resources(self, session_id: str) -> None:
         from common import config as common_config
@@ -669,56 +703,24 @@ class SessionService:
         async for event in stream:
             yield event
 
+    @property
+    def continuity(self) -> ProjectContinuity:
+        return ProjectContinuity(
+            self.run_state_store, self.session_repo, self._validate_identity, _redact_snapshot_text
+        )
+
     async def prepare_resume_run(
         self,
         agent_id: str,
         run_id: str,
+        *,
+        working_dir: str | None = None,
+        session_id: str | None = None,
     ) -> AsyncGenerator[dict, None]:
-        """Validate recovery and discard stale output before opening an SSE response."""
-        try:
-            if self.run_state_store is None:
-                raise HTTPException(503, "Run state is temporarily unavailable")
-            state = self.run_state_store.get(run_id)
-        except (ValueError, RunStateError) as exc:
-            raise HTTPException(404, "Run not found") from exc
-        if state is None or state.agent_id != agent_id or not state.session_id:
-            raise HTTPException(404, "Run not found")
-        if state.status not in {
-            RunStatus.INCOMPLETE,
-            RunStatus.FAILED,
-            RunStatus.CANCELLED,
-        }:
-            raise HTTPException(409, f"Run cannot be resumed from {state.status.value}")
-        if not state.identity_id:
-            raise HTTPException(409, "Run is missing its execution identity")
-        self._validate_identity(state.identity_id)
-
-        if not state.message_id:
-            raise HTTPException(
-                409,
-                "Run predates message-bound resume and cannot be resumed safely",
-            )
-        user_message = await self.session_repo.get_message(state.session_id, state.message_id)
-        if (
-            user_message is None
-            or user_message.get("role") != "user"
-            or not isinstance(user_message.get("content"), str)
-        ):
-            raise HTTPException(409, "Run message is no longer available for resume")
-        # A newer user turn after this run's message means the session moved past
-        # it; the check is bounded to the tail, which is all that can invalidate
-        # a resume.
-        after_rows = await self.session_repo.get_messages_since(
-            state.session_id, state.message_id, limit=20
+        """Repeat read-only preflight immediately before opening the stream."""
+        state, user_message = await self.continuity.target(
+            agent_id, run_id, working_dir=working_dir, session_id=session_id
         )
-        if any(
-            row.get("role") == "user" and row.get("kind", "normal") == "normal"
-            for row in after_rows
-        ):
-            raise HTTPException(
-                409,
-                "Run has a newer user turn and cannot be resumed into this session safely",
-            )
         get_steering = getattr(self.session_repo, "get_steering_messages", None)
         steering_rows = (
             await get_steering(state.session_id, state.message_id)
@@ -745,7 +747,7 @@ class SessionService:
             skill_name=state.forced_skill,
             working_dir=state.working_dir,
             _history_override=history,
-            _resume_run_id=run_id,
+            _resume_run_id=state.run_id,
             _message_id=state.message_id,
             _execution_identity_id=state.identity_id,
             _steering_history=steering_history,
@@ -861,6 +863,7 @@ class SessionService:
         run_id: str | None = None
         run = None
         terminal_status = "completed"
+        completed_reply = False
         terminal_reason: str | None = None
         terminal_notice: str | None = None
         terminal_budget: dict | None = None
@@ -875,6 +878,8 @@ class SessionService:
                     user_message = await self.session_repo.add_message(session_id, "user", content)
                     message_id = str(user_message["id"])
                 else:
+                    if not _message_id or not await self.session_repo.is_current_turn(session_id, _message_id):
+                        raise ValueError("The conversation advanced before resume could start")
                     history = list(_history_override or [])
                     message_id = _message_id
             session_meta = await self.session_repo.get_owned(session_id, agent_id)
@@ -917,8 +922,13 @@ class SessionService:
                     max_cost_usd=budget.get("max_cost_usd"),
                     unpriced_cost_policy=budget.get("unpriced_cost_policy", "warn_only"),
                 )
+            async def commit_resumed_reply(text: str) -> None:
+                nonlocal msg
+                msg = await self.session_repo.replace_interrupted_reply(session_id, message_id, text)
+
             request = EngineRequest(
                 message=content,
+                commit_reply=commit_resumed_reply if _resume_run_id is not None else None,
                 history=history,
                 context=context,
                 forced_skill=skill_name,
@@ -986,7 +996,8 @@ class SessionService:
                         yield sse("provisional_retract", payload)
                 elif t == "text_delta":
                     chunk = ev.data.get("text", "")
-                    full_reply.append(chunk)
+                    if not ev.data.get("notice"):
+                        full_reply.append(chunk)
                     if not ev.data.get("already_streamed"):
                         yield sse("message", {"text": chunk})
                 elif t == "steering_applied":
@@ -1203,10 +1214,13 @@ class SessionService:
                     terminal_reason = str(ev.data.get("reason", "agent_failed"))
                 elif t == "run_finished":
                     status = ev.data.get("status")
+                    completed_reply = status == "completed"
                     if status in ("completed", "incomplete", "failed"):
                         terminal_status = status
                     reason = ev.data.get("reason")
                     terminal_reason = reason if isinstance(reason, str) and reason else None
+                    if terminal_reason == "reply_persistence_failed":
+                        terminal_notice = "回复保存失败，已保留原答复，可重试。"
                     raw_budget = ev.data.get("budget")
                     if isinstance(raw_budget, dict):
                         limits = raw_budget.get("limits") if isinstance(raw_budget.get("limits"), dict) else {}
@@ -1246,41 +1260,25 @@ class SessionService:
                     await close_run()
                 except Exception:
                     logger.warning("failed to close agent run (session=%s)", session_id, exc_info=True)
+            resumed = _resume_run_id is not None
             reply_text = "".join(full_reply)
-            if not reply_text:
+            if not reply_text and not resumed:
                 # Direct provider text and active provisional drafts have already
                 # reached the client.  On disconnect preserve exactly that visible
                 # state, but never persist drafts that were explicitly retracted.
                 reply_text = "".join(
                     "".join(chunks) for chunks in visible_provisional_reply.values()
                 ) or "".join(visible_raw_reply)
-            if reply_text:
+            # A dropped stream, rate limit, provisional draft or runtime
+            # notice is never authority to overwrite a useful saved reply.
+            if resumed and (not completed_reply or terminal_status != "completed"):
+                reply_text = ""
+            if msg is None and reply_text.strip():
                 try:
-                    if _resume_run_id is not None and _message_id is not None:
-                        # Only a resumed run that produced a replacement reply may
-                        # delete the interrupted run's stale partial output; a
-                        # resume that fails before producing text keeps it.
-                        #
-                        # discard MUST run before add_message: the discard deletes
-                        # every assistant row between the user message and the next
-                        # user turn, so inserting first would delete the new reply.
-                        # Both steps run inside ONE shielded coroutine: two separate
-                        # shields let a client disconnect (anyio re-delivers the
-                        # cancellation on every loop tick) raise CancelledError —
-                        # a BaseException the except-clause below cannot catch —
-                        # at the await between them, deleting the old reply and
-                        # never inserting the replacement.  As one unit the pair is
-                        # atomic against that cancellation.
-                        async def _persist_replacement() -> dict:
-                            await self.session_repo.discard_assistant_messages_after_user(
-                                session_id,
-                                _message_id,
-                            )
-                            return await self.session_repo.add_message(
-                                session_id, "assistant", reply_text
-                            )
-
-                        msg = await asyncio.shield(_persist_replacement())
+                    if resumed:
+                        # Compatibility with stream adapters that acknowledge
+                        # completion without calling the delivery barrier.
+                        await asyncio.shield(commit_resumed_reply(reply_text))
                     else:
                         msg = await asyncio.shield(
                             self.session_repo.add_message(session_id, "assistant", reply_text)
@@ -1297,6 +1295,8 @@ class SessionService:
             "id": msg["id"] if msg else None,
             "status": terminal_status,
         }
+        if _resume_run_id is not None:
+            done_payload["reply_replaced"] = msg is not None
         if run_id is not None:
             done_payload["run_id"] = run_id
         if terminal_reason:

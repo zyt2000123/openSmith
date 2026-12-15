@@ -21,6 +21,14 @@ def bind_memory_ops_tool(services: RuntimeServices, state_dir: Path) -> None:
         async def execute_with_memory_context(**kwargs):
             kwargs["memory_dir"] = memory_dir
             kwargs["memory_api"] = memory_api
+            if kwargs.get("action") == "add":
+                from engine.memory.maintenance import MemoryMaintenanceService
+
+                async with MemoryMaintenanceService._evidence_lock(memory_dir):
+                    result = await func(**kwargs)
+                    if isinstance(result, str) and result.startswith("OK:"):
+                        MemoryMaintenanceService.request_compilation(memory_dir)
+                    return result
             return await func(**kwargs)
 
         return execute_with_memory_context

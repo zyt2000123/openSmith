@@ -7,6 +7,7 @@ import { LIFECYCLE_HOOKS } from "./hooks.js";
 import {
   type ListNavigation,
   moveListIndex,
+  RUNS_PANEL_VISIBLE_ITEMS,
   SKILLS_PANEL_VISIBLE_ITEMS,
   SLASH_MENU_VISIBLE_ITEMS,
 } from "./list-navigation.js";
@@ -253,6 +254,39 @@ export function handleSkillToggle(key: Key, options: ShellInputOptions): boolean
   return true;
 }
 
+const RUN_ACTIONS = new Map<string, "changes" | "resume" | "undo" | "trace">([
+  ["1", "changes"],
+  ["2", "resume"],
+  ["3", "undo"],
+  ["t", "trace"],
+]);
+
+function handleRunNavigation(input: string, key: Key, options: ShellInputOptions): boolean {
+  if (options.panel !== "runs" || key.escape || key.tab) return false;
+  const state = options.getState();
+  if (input === "g") {
+    state.set({ runView: state.runView === "all" ? "project" : "all" });
+    return true;
+  }
+  if (state.runView !== "project" || !state.projectRuns?.length) return true;
+  const navigation = navigationFromKey(key);
+  if (navigation) {
+    state.set({
+      projectRunIndex: moveListIndex(
+        state.projectRunIndex,
+        state.projectRuns.length,
+        navigation,
+        RUNS_PANEL_VISIBLE_ITEMS,
+      ),
+    });
+    return true;
+  }
+  const selected = state.projectRuns[state.projectRunIndex];
+  const action = key.return ? "changes" : RUN_ACTIONS.get(input);
+  if (selected && action) void options.bridge.openProjectRun(selected, action);
+  return true;
+}
+
 function handleTokenNavigation(key: Key, options: ShellInputOptions): boolean {
   if (options.panel !== "tokens" || options.slashMenuOpen) return false;
   if (!key.leftArrow && !key.rightArrow) return false;
@@ -465,6 +499,14 @@ function handlePickerInput(key: Key, options: ShellInputOptions): boolean {
   return handleSkillsNavigation(key, options);
 }
 
+function handleViewInput(input: string, key: Key, options: ShellInputOptions): boolean {
+  return (
+    handleChannelToggle(input, key, options) ||
+    handleViewToggle(input, key, options) ||
+    handleRunNavigation(input, key, options)
+  );
+}
+
 export function routeInput(input: string, key: Key, options: ShellInputOptions): void {
   if (handleCtrlC(input, key, options)) return;
   if (options.compressing) {
@@ -478,8 +520,7 @@ export function routeInput(input: string, key: Key, options: ShellInputOptions):
   }
   if (handleModelPickerInput(key, options)) return;
   if (handleApprovalInput(key, options)) return;
-  if (handleChannelToggle(input, key, options)) return;
-  if (handleViewToggle(input, key, options)) return;
+  if (handleViewInput(input, key, options)) return;
   if (handleQueuedEdit(key, options)) return;
   if (handlePickerInput(key, options)) return;
   if (handleTokenNavigation(key, options)) return;

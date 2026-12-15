@@ -1,3 +1,4 @@
+import path from "node:path";
 import { localAuthHeaders } from "./auth.js";
 import { sanitizeTerminalText, sanitizeUnknownText } from "./sanitize.js";
 import { parseSmithUiPayload, type SmithUiPayload } from "./smith-ui-schema.js";
@@ -32,6 +33,16 @@ export type LlmTimeoutProfile = Partial<Record<LlmTimeoutField, number>>;
 
 export type LlmConfig = {
   configured: boolean;
+  /** Read only. Never copy these merged values to the settings draft. */
+  effective?: {
+    configured: boolean;
+    provider: string;
+    model: string;
+    has_api_key: boolean;
+    sources: Record<"api_key" | "base_url" | "provider" | "model", string>;
+    missing: string[];
+    connectivity: "unchecked";
+  };
   has_api_key: boolean;
   /** Display-only name of the company or relay serving the model. */
   vendor?: string;
@@ -169,7 +180,38 @@ export type MemoryMaintenance = {
   last_error?: string | null;
 };
 
+export type ProjectRun = {
+  run_id: string;
+  session_id: string;
+  status: string;
+  title: string;
+  updated_at: string;
+  reason: string | null;
+  resumable: boolean;
+  resume_blocked: string | null;
+  file_count: number;
+  conflict_count: number;
+  edited_count: number;
+  unavailable_count: number;
+  verification: "unknown" | "passed" | "failed";
+  test_runner: string | null;
+  test_exit_code: number | null;
+};
+
+export type RunChanges = {
+  run_id: string;
+  files: Array<{
+    path: string;
+    existed: boolean;
+    status: "ready" | "legacy" | "conflict" | "failed";
+    edited: boolean;
+    diff: string;
+    reason: string;
+  }>;
+};
+
 export type RunState = {
+  resume_blocked?: string | null;
   run_id: string;
   agent_id: string;
   session_id?: string | null;
@@ -296,6 +338,7 @@ export type StreamEvent =
       type: "done";
       id?: string;
       runId?: string;
+      replyReplaced?: boolean;
       status: StreamTerminalStatus;
       reason?: string;
       budget?: TurnBudget;
@@ -660,8 +703,15 @@ export async function listSkills(baseUrl: string): Promise<SkillSummary[]> {
  * tasks that outlive the turn that scheduled them, so no per-run SSE stream
  * can carry their state — it is polled.
  */
+export function projectCwd(): string {
+  return path.resolve(process.env.SMITH_PROJECT_CWD?.trim() || process.cwd());
+}
+
 export async function fetchMemoryMaintenance(baseUrl: string): Promise<MemoryMaintenance> {
-  const maintenance = await request<MemoryMaintenance>(baseUrl, "/api/agent/memory/status");
+  const maintenance = await request<MemoryMaintenance>(
+    baseUrl,
+    `/api/agent/memory/status?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
   return {
     ...maintenance,
     last_error: maintenance.last_error ? sanitizeTerminalText(maintenance.last_error) : maintenance.last_error,
@@ -738,11 +788,29 @@ export type RunCheckpoint = {
   files: CheckpointFile[];
 };
 
+export type RewindPreview = {
+  run_id: string | null;
+  preview_token: string | null;
+  files: {
+    path: string;
+    status: "ready" | "legacy" | "conflict" | "failed";
+    action: "restore" | "delete";
+    reason: string;
+    diff: string;
+  }[];
+};
+
+export async function previewRewind(baseUrl: string, sessionId: string, runId?: string): Promise<RewindPreview> {
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+  return request<RewindPreview>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/rewind/preview${query}`);
+}
+
 export type RewindResult = {
   rewound: boolean;
   run_id: string | null;
   restored_files: string[];
   deleted_files: string[];
+  conflict_files: string[];
   failed_files: string[];
   reason: string | null;
 };
@@ -760,13 +828,13 @@ export async function listCheckpoints(
 export async function rewindSession(
   baseUrl: string,
   sessionId: string,
-  runId?: string,
-  signal?: AbortSignal,
+  runId: string,
+  previewToken: string,
+  confirmLegacy: boolean,
 ): Promise<RewindResult> {
   return request<RewindResult>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/rewind`, {
     method: "POST",
-    body: runId ? { run_id: runId } : {},
-    signal,
+    body: { run_id: runId, preview_token: previewToken, confirm_legacy: confirmLegacy },
   });
 }
 
@@ -793,8 +861,36 @@ export async function resolveRunApproval(
   });
 }
 
+export async function listProjectRuns(baseUrl: string, sessionId?: string, limit = 10): Promise<ProjectRun[]> {
+  const query = new URLSearchParams({ working_dir: projectCwd(), limit: String(limit) });
+  if (sessionId) query.set("session_id", sessionId);
+  const rows = await request<ProjectRun[]>(baseUrl, `/api/agent/continuity?${query}`, {
+    timeoutMs: limit === 1 ? 2500 : DEFAULT_REQUEST_TIMEOUT_MS,
+  });
+  return rows.map((row) => ({
+    ...row,
+    title: sanitizeUnknownText(row.title),
+    status: sanitizeUnknownText(row.status),
+    updated_at: sanitizeUnknownText(row.updated_at),
+    reason: sanitizeUnknownText(row.reason) || null,
+    resume_blocked: sanitizeUnknownText(row.resume_blocked) || null,
+    test_runner: sanitizeUnknownText(row.test_runner) || null,
+  }));
+}
+
+export async function getRunChanges(baseUrl: string, runId: string): Promise<RunChanges> {
+  return request<RunChanges>(
+    baseUrl,
+    `/api/agent/runs/${encodeURIComponent(runId)}/changes?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
+}
+
 export async function getRun(baseUrl: string, runId: string): Promise<RunState> {
-  return request<RunState>(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}`);
+  const run = await request<RunState>(
+    baseUrl,
+    `/api/agent/runs/${encodeURIComponent(runId)}?working_dir=${encodeURIComponent(projectCwd())}`,
+  );
+  return { ...run, resume_blocked: sanitizeUnknownText(run.resume_blocked) || null };
 }
 
 export async function deleteSession(
@@ -1200,6 +1296,7 @@ const SSE_EVENT_DECODERS: Partial<Record<string, SseEventDecoder>> = {
     const rawBudget = payload.budget && typeof payload.budget === "object" ? objectPayload(payload.budget) : null;
     return {
       type: "done",
+      ...(typeof payload.reply_replaced === "boolean" ? { replyReplaced: payload.reply_replaced } : {}),
       id: payload.id ? String(payload.id) : undefined,
       ...(payload.run_id ? { runId: String(payload.run_id) } : {}),
       ...(typeof payload.reason === "string" && payload.reason ? { reason: payload.reason.slice(0, 500) } : {}),
@@ -1411,7 +1508,8 @@ export async function* streamMessage(
 export async function* streamRunResume(
   baseUrl: string,
   runId: string,
-  options: StreamOptions = {},
+  options: StreamOptions & { sessionId?: string } = {},
 ): AsyncGenerator<StreamEvent, void, void> {
-  yield* streamRequest(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}/resume`, undefined, options);
+  const body = options.sessionId ? { session_id: options.sessionId, working_dir: projectCwd() } : undefined;
+  yield* streamRequest(baseUrl, `/api/agent/runs/${encodeURIComponent(runId)}/resume`, body, options);
 }

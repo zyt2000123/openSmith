@@ -6,6 +6,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from common import config as common_config
+from common.projects import project_root
 from engine.safety.tool_guard import ToolGuard
 from engine.tool.interface import ToolCall, ToolDefinition
 
@@ -92,16 +93,11 @@ class ProjectInstructionService:
     @staticmethod
     def _project_root(working_dir: str | Path) -> Path:
         try:
-            start = Path(working_dir).expanduser().resolve(strict=True)
-        except OSError as exc:
+            return project_root(working_dir)
+        except NotADirectoryError as exc:
+            raise HTTPException(422, "Working directory must be a directory") from exc
+        except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(422, "Working directory is unavailable") from exc
-        if not start.is_dir():
-            raise HTTPException(422, "Working directory must be a directory")
-
-        for candidate in (start, *start.parents):
-            if (candidate / ".git").exists():
-                return candidate
-        return start
 
     @staticmethod
     def _ensure_safe_target(smith_dir: Path, target: Path) -> None:

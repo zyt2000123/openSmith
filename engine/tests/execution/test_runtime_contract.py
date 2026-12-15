@@ -5,6 +5,8 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+
+from engine.memory.projects import project_memory_dir
 from types import SimpleNamespace
 
 import pytest
@@ -1062,8 +1064,8 @@ def test_prepare_runtime_injects_the_whole_durable_view(
 
     async def run() -> tuple[str, dict[str, object]]:
         runtime, services, _ = _runtime(tmp_path)
-        memory_dir = runtime.profile_dir / "memory"
-        memory_dir.mkdir()
+        memory_dir = project_memory_dir(runtime.profile_dir, tmp_path)
+        memory_dir.mkdir(parents=True)
         (memory_dir / "durable.md").write_text(
             "# Durable Project Memory\n\n"
             "## Active Work\n"
@@ -1097,7 +1099,7 @@ def test_prepare_runtime_initializes_empty_durable_memory(tmp_path: Path) -> Non
     async def run() -> str:
         runtime, services, _ = _runtime(tmp_path)
         await prepare_runtime(EngineRequest(message="hello"), runtime, services)
-        return (runtime.profile_dir / "memory" / "durable.md").read_text(encoding="utf-8")
+        return (project_memory_dir(runtime.profile_dir, tmp_path) / "durable.md").read_text(encoding="utf-8")
 
     assert asyncio.run(run()) == EMPTY_DURABLE_DOC
 
@@ -1735,6 +1737,7 @@ def test_incomplete_run_persists_learning_with_partial_status(
         route=SimpleNamespace(identity_id="smith", route_id="direct", pipeline_id=None),
         chain=None,
         state_dir=runtime.profile_dir,
+        memory_dir=project_memory_dir(runtime.profile_dir, tmp_path),
         working_dir=tmp_path,
     )
     captured: dict[str, object] = {}
@@ -1790,6 +1793,7 @@ def test_memory_finalization_generations_stay_attributable(
         route=SimpleNamespace(identity_id="smith", route_id="direct", pipeline_id=None),
         chain=None,
         state_dir=runtime.profile_dir,
+        memory_dir=project_memory_dir(runtime.profile_dir, tmp_path),
         working_dir=tmp_path,
     )
     observed: dict[str, object] = {}
@@ -1834,6 +1838,7 @@ def test_runtime_memory_requires_a_successful_tool_result(
             route=SimpleNamespace(identity_id="smith", route_id="direct", pipeline_id=None),
             chain=None,
             state_dir=runtime.profile_dir,
+            memory_dir=project_memory_dir(runtime.profile_dir, tmp_path / case_name),
             working_dir=tmp_path / case_name,
         )
         captured: dict[str, object] = {}
@@ -2003,7 +2008,7 @@ def test_reply_with_runtime_marks_actual_tool_activity(tmp_path: Path) -> None:
 
         assert result.text == "tool-assisted reply"
         assert result.had_tools is True
-        assert (runtime.profile_dir / "memory" / "recent.jsonl").is_file()
+        assert (project_memory_dir(runtime.profile_dir, tmp_path) / "recent.jsonl").is_file()
         return llm
 
     llm = asyncio.run(run())
@@ -2024,7 +2029,7 @@ def test_runtime_compiles_tool_backed_work_into_durable_memory(tmp_path: Path) -
         llm = ToolCallingMemoryLLM()
         services.llm = llm  # type: ignore[assignment]
         services.gate_llm = PassReviewer()  # type: ignore[assignment]
-        state_dir = runtime.profile_dir / "memory"
+        state_dir = project_memory_dir(runtime.profile_dir, tmp_path)
         state_dir.mkdir(parents=True)
         from engine.memory.store import _COMPILE_INTERVAL
 
@@ -2207,12 +2212,11 @@ def test_pending_user_input_restores_only_the_paused_chain_route(tmp_path: Path)
 
 
 def test_grill_me_entry_routes_to_requirements_chain_even_without_keyword(tmp_path: Path) -> None:
-    from engine.execution.orchestration.preparation import _route_grill_me_entry
+    from engine.execution.routing.task_router import route_task
 
     agents_dir = Path(__file__).resolve().parents[3] / "agents"
-    route = _route_grill_me_entry(
-        EngineRequest(message="a vague product idea", forced_skill="grill-me"),
-        IdentityCatalog.load(agents_dir / "identities"),
+    route = route_task(
+        "a vague product idea", IdentityCatalog.load(agents_dir / "identities"), forced_skill="grill-me"
     )
 
     assert route is not None

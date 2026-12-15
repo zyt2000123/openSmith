@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 
 import aiosqlite
 
@@ -31,3 +32,19 @@ async def get_app_db() -> aiosqlite.Connection:
                 await ensure_schema(db)
                 _initialized_db = db
     return db
+
+
+@lru_cache(maxsize=1)
+def _write_slot(loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+    # An asyncio.Lock binds to the first loop that needs to wait on it.
+    # Do not carry a contended lock into a new application lifespan.
+    return asyncio.Lock()
+
+
+def message_write_slot() -> asyncio.Lock:
+    """FIFO admission between local message writers and estimate batches.
+
+    SQLite still arbitrates other connections/processes. A queued user message
+    wins the next local slot without polling or delaying an idle backfill.
+    """
+    return _write_slot(asyncio.get_running_loop())

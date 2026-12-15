@@ -7,14 +7,17 @@ import json
 import os
 import re
 import shutil
+import threading
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from .rewind import fingerprint, inspect_file, preview_token as plan_token
 
 if TYPE_CHECKING:
     from .interface import ToolCall, ToolDefinition
@@ -49,12 +52,17 @@ class FileCheckpointEntry:
     path: str
     backup_name: str  # "" marks a file that did not exist prior to the run
     existed: bool
+    # Missing = legacy. Empty = tracked but no successful provider completion.
+    post_sha256: str | None = ""
+    backup_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "path": self.path,
             "backup_name": self.backup_name,
             "existed": self.existed,
+            "post_sha256": self.post_sha256,
+            "backup_sha256": self.backup_sha256,
         }
 
     @classmethod
@@ -63,6 +71,8 @@ class FileCheckpointEntry:
             path=str(data["path"]),
             backup_name=str(data.get("backup_name", "")),
             existed=bool(data.get("existed", False)),
+            post_sha256=data.get("post_sha256"),
+            backup_sha256=str(data.get("backup_sha256") or ""),
         )
 
 
@@ -114,18 +124,21 @@ class FileSnapshot:
         snap.track(path)                     # call BEFORE write_file/edit_file
         snap.rewind(path)                    # restore one file to pre-modification state
         snap.track(path, run_id=run_id)      # group into a per-run checkpoint
+        snap.record_written(path, run_id=run_id)  # only after a confirmed write
         snap.rewind_run(run_id)              # restore/delete all files touched by a run
     """
 
-    def __init__(self, session_id: str = "default"):
+    def __init__(self, session_id: str = "default", *, create: bool = True):
         session_id = _safe_session_id(session_id)
         self.session_id = session_id
+        self._lock = threading.RLock()
         try:
             from common.config import DATA_DIR
             self._backup_dir = DATA_DIR / "snapshots" / session_id
         except Exception:
             self._backup_dir = Path.home() / ".agent-smith" / "snapshots" / session_id
-        self._backup_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._backup_dir.mkdir(parents=True, exist_ok=True)
         # Sibling manifest file (kept outside ``_backup_dir`` so backup-dir
         # file counts remain strictly equal to backup artifacts).
         self._manifest_path = self._backup_dir.parent / f"{session_id}.manifest.json"
@@ -194,6 +207,8 @@ class FileSnapshot:
             else:
                 self._tracked.pop(resolved, None)
         for name in removable:
+            if Path(name).name != name:
+                continue
             try:
                 (self._backup_dir / name).unlink(missing_ok=True)
             except OSError:
@@ -212,20 +227,31 @@ class FileSnapshot:
                         evicted_backups.add(entry.backup_name)
         # Keep the FIRST pre-modification snapshot within a run so rewinding
         # restores the state before the run started even across multiple edits.
-        if resolved not in cp.files:
+        previous = cp.files.get(resolved)
+        before = fingerprint(self._backup_dir / backup_name) if existed else ""
+        if previous is None:
             cp.files[resolved] = FileCheckpointEntry(
-                path=resolved,
-                backup_name=backup_name,
-                existed=existed,
+                path=resolved, backup_name=backup_name, existed=existed, backup_sha256=before
             )
-            self._save_manifest()
+        else:
+            # Preserve edits made by somebody else between writes (including
+            # across resume). A final successful write cannot clear this gap.
+            uninterrupted = bool(before) and previous.post_sha256 == before
+            cp.files[resolved] = replace(previous, post_sha256="" if uninterrupted else "interleaved")
+        self._save_manifest()
         if evicted_backups:
             self._gc_unreferenced_backups(evicted_backups)
 
     def track(self, filepath: str, *, run_id: str | None = None) -> bool:
         """Backup a file before it gets modified. Returns True if backup was created."""
+        with self._lock:
+            return self._track(filepath, run_id=run_id)
+
+    def _track(self, filepath: str, *, run_id: str | None) -> bool:
         resolved = os.path.realpath(filepath)
         if not os.path.isfile(resolved):
+            if os.path.lexists(resolved):
+                return False
             self._tracked.setdefault(resolved, []).append("")
             self._prune(resolved)
             if run_id:
@@ -246,6 +272,21 @@ class FileSnapshot:
         if run_id:
             self._record_run_entry(run_id, resolved, backup_name, existed=True)
         return True
+
+    def record_written(self, filepath: str, *, run_id: str) -> None:
+        """Seal a pending entry with the postimage of a successful write."""
+        path = Path(os.path.realpath(filepath))
+        with self._lock:
+            cp = next((item for item in self._checkpoints if item.run_id == run_id), None)
+            entry = cp.files.get(str(path)) if cp else None
+            if cp is None or entry is None or entry.post_sha256 != "":
+                return
+            try:
+                digest = fingerprint(path)
+            except (OSError, RuntimeError):
+                return
+            cp.files[entry.path] = replace(entry, post_sha256=digest)
+            self._save_manifest()
 
     def _referenced_backups(self) -> set[str]:
         return {
@@ -298,77 +339,83 @@ class FileSnapshot:
 
     def list_checkpoints(self) -> list[dict[str, Any]]:
         """Return run checkpoints newest-first."""
-        return [cp.to_summary() for cp in reversed(self._checkpoints)]
+        with self._lock:
+            return [cp.to_summary() for cp in reversed(self._checkpoints)]
 
-    def rewind_run(self, run_id: str | None = None) -> dict[str, Any]:
-        """Restore or delete all files touched by ``run_id`` (or the latest run)."""
-        if not self._checkpoints:
+    def _plan(self, run_id: str | None):
+        later: set[str] = set()
+        for cp in reversed(self._checkpoints):
+            if run_id is None or cp.run_id == run_id:
+                return cp, [inspect_file(f, self._backup_dir, later) for f in cp.files.values()]
+            later.update(cp.files)
+        return None, []
+
+    def describe_changes(self, run_id: str, *, include_diff: bool = False) -> list[dict[str, Any]]:
+        """Return original-to-current evidence. Never issue an undo token here."""
+        with self._lock:
+            _, plans = self._plan(run_id)
+            return [
+                {
+                    "path": plan.entry.path,
+                    "existed": plan.entry.existed,
+                    "status": plan.status,
+                    "edited": bool(plan.current and plan.entry.post_sha256
+                                   and plan.entry.post_sha256 != plan.current),
+                    "reason": plan.reason,
+                    "diff": plan.preview(include_diff=include_diff and i < 20, forward=True)["diff"],
+                }
+                for i, plan in enumerate(plans)
+            ]
+
+    def preview_run(self, run_id: str | None = None, *, include_diff: bool = True) -> dict[str, Any]:
+        """Inspect without consuming backups, granting approval, or changing files."""
+        with self._lock:
+            cp, plans = self._plan(run_id)
+            if cp is None:
+                return {"run_id": run_id, "files": [], "reason": "checkpoint_not_found"}
             return {
-                "rewound": False,
-                "run_id": run_id,
-                "restored_files": [],
-                "deleted_files": [],
-                "failed_files": [],
-                "reason": "no_checkpoints",
-            }
-        target_index: int | None = None
-        if run_id is None:
-            target_index = len(self._checkpoints) - 1
-        else:
-            for idx, cp in enumerate(self._checkpoints):
-                if cp.run_id == run_id:
-                    target_index = idx
-                    break
-        if target_index is None:
-            return {
-                "rewound": False,
-                "run_id": run_id,
-                "restored_files": [],
-                "deleted_files": [],
-                "failed_files": [],
-                "reason": "checkpoint_not_found",
+                "run_id": cp.run_id,
+                "preview_token": plan_token(self.session_id, cp.run_id, plans),
+                "files": [p.preview(include_diff=include_diff and i < 20) for i, p in enumerate(plans)],
             }
 
-        cp = self._checkpoints[target_index]
-        restored: list[str] = []
-        deleted: list[str] = []
-        failed: list[str] = []
-
-        for entry in cp.files.values():
-            if not entry.existed or not entry.backup_name:
-                try:
-                    if os.path.exists(entry.path):
-                        os.remove(entry.path)
-                    deleted.append(entry.path)
-                except OSError:
-                    failed.append(entry.path)
-                continue
-
-            backup_path = self._backup_dir / entry.backup_name
-            if not backup_path.is_file():
-                failed.append(entry.path)
-                continue
-            try:
-                os.makedirs(os.path.dirname(entry.path), exist_ok=True)
-                shutil.copy2(str(backup_path), entry.path)
-                restored.append(entry.path)
-            except OSError:
-                failed.append(entry.path)
-
-        if not failed:
-            rewound_cp = self._checkpoints.pop(target_index)
-            self._save_manifest()
-            self._gc_unreferenced_backups(
-                {entry.backup_name for entry in rewound_cp.files.values() if entry.backup_name}
-            )
-
-        return {
-            "rewound": not failed and bool(restored or deleted),
-            "run_id": cp.run_id,
-            "restored_files": restored,
-            "deleted_files": deleted,
-            "failed_files": failed,
+    def rewind_run(
+        self, run_id: str | None = None, *, preview_token: str | None = None,
+        confirm_legacy: bool = False,
+    ) -> dict[str, Any]:
+        """Apply safe entries. Leave failed and conflicting entries retryable."""
+        outcome: dict[str, Any] = {
+            "rewound": False, "run_id": run_id, "restored_files": [],
+            "deleted_files": [], "failed_files": [], "conflict_files": [],
         }
+        with self._lock:
+            cp, plans = self._plan(run_id)
+            if cp is None:
+                outcome["reason"] = "checkpoint_not_found" if self._checkpoints else "no_checkpoints"
+                return outcome
+            outcome["run_id"] = cp.run_id
+            if preview_token is not None and preview_token != plan_token(self.session_id, cp.run_id, plans):
+                outcome["reason"] = "preview_changed"
+                outcome["conflict_files"] = [p.entry.path for p in plans if p.status != "ready"]
+                return outcome
+            consumed = set()
+            for plan in plans:
+                result = "failed" if plan.status == "failed" else "conflict"
+                if plan.status == "ready" or (plan.status == "legacy" and confirm_legacy and preview_token):
+                    try:
+                        result = plan.apply()
+                    except (OSError, RuntimeError):
+                        result = "failed"
+                outcome[result + "_files"].append(plan.entry.path)
+                if result in ("restored", "deleted"):
+                    consumed.add(cp.files.pop(plan.entry.path).backup_name)
+            if not cp.files:
+                self._checkpoints.remove(cp)
+                outcome["rewound"] = True
+            if consumed:
+                self._save_manifest()
+                self._gc_unreferenced_backups(consumed)
+            return outcome
 
 
 _active_snapshots: OrderedDict[str, FileSnapshot] = OrderedDict()
@@ -412,18 +459,25 @@ def use_snapshot_context(
         _SNAPSHOT_CONTEXT.reset(token)
 
 
-def record_pre_write_snapshot(call: "ToolCall", defn: "ToolDefinition") -> None:
-    """Best-effort pre-write backup for file-mutating tools during a bound run."""
+def record_pre_write_snapshot(
+    call: "ToolCall", defn: "ToolDefinition",
+) -> tuple[FileSnapshot, str, list[str]] | None:
+    """Return exactly the file paths that got a usable pre-write checkpoint."""
     ctx = _SNAPSHOT_CONTEXT.get()
-    if ctx is None or not defn.is_write_tool or not defn.path_args:
-        return
+    # git_ops also declares path arguments (including cwd). They aren't
+    # necessarily written files, and restoring them cannot undo Git operations.
+    if ctx is None or not defn.is_write_tool or defn.opaque_command or defn.name == "git_ops":
+        return None
     session_id, run_id = ctx
+    paths = []
     try:
         snap = get_snapshot(session_id)
-    except ValueError:
-        return
-    for arg in defn.path_args:
-        raw_path = call.arguments.get(arg)
-        if isinstance(raw_path, str) and raw_path.strip():
-            snap.track(raw_path, run_id=run_id)
-
+        for arg in defn.path_args:
+            path = call.arguments.get(arg)
+            if isinstance(path, str) and path.strip():
+                resolved = os.path.realpath(path)
+                if resolved not in paths and snap.track(resolved, run_id=run_id):
+                    paths.append(resolved)
+    except (OSError, ValueError):
+        return None
+    return snap, run_id, paths

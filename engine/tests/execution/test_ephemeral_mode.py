@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from engine.memory.projects import project_memory_dir
+
 import pytest
 
 from engine.execution.orchestration.lifecycle import run_stream_with_runtime
@@ -38,11 +40,11 @@ def _setup_profile(tmp_path: Path) -> tuple[Path, Path, Path]:
     (profile_dir / "style.md").write_text("# Style\nConcise.\n", encoding="utf-8")
     (profile_dir / "workflow.md").write_text("# Workflow\nBe helpful.\n", encoding="utf-8")
     (profile_dir / "context.md").write_text("# User\nPrefers terse output.\n", encoding="utf-8")
-    mem_dir = profile_dir / "memory"
-    mem_dir.mkdir(parents=True)
-    (mem_dir / "durable.md").write_text("# Durable\nProject uses FastAPI.\n", encoding="utf-8")
     work_dir = tmp_path / "workspace"
     work_dir.mkdir()
+    mem_dir = project_memory_dir(profile_dir, work_dir)
+    mem_dir.mkdir(parents=True)
+    (mem_dir / "durable.md").write_text("# Durable\nProject uses FastAPI.\n", encoding="utf-8")
     agents_dir = Path(__file__).resolve().parents[3] / "agents"
     return profile_dir, work_dir, agents_dir
 
@@ -104,7 +106,7 @@ async def test_read_only_tools_narrows_registry_to_pure_reads(tmp_path: Path):
 async def test_ephemeral_run_skips_runtime_learning_persistence(tmp_path: Path):
     """ephemeral=True runs cleanly without writing anything to memory/recent.jsonl."""
     profile_dir, work_dir, agents_dir = _setup_profile(tmp_path)
-    recent_log = profile_dir / "memory" / "recent.jsonl"
+    recent_log = project_memory_dir(profile_dir, work_dir) / "recent.jsonl"
     assert not recent_log.exists()
 
     registry = ToolRegistry()

@@ -2,7 +2,7 @@
 
 ## 本章结论
 
-每个主题只有一篇正本。当前基线为 **最新 `main`（`9482589`）**：每条断言都能追溯到源码路径或测试，追不到的一律标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
+每个主题只有一篇正本。当前实现以同一版本的源码与测试为准。尚未验证的内容标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
 
 写作与维护契约见 [00 · 文档阅读指南与表达规范](00-文档阅读指南与表达规范.md)。
 
@@ -92,10 +92,10 @@ graph LR
 | 文档 | 讲什么 | 规模（非测试源码） |
 | --- | --- | --- |
 | [40 · Common](layers/40-Common.md) | 路径根、YAML、SQLite 连接、审计哈希链、Vault 凭据库、敏感规则 SSoT。零业务逻辑 | 2.1k 行 |
-| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、Replay Eval 评测套件、非目标 | 39.4k 行 |
+| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、Replay Eval 评测套件、非目标 | 40.1k 行 |
 | [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 11.1k 行 |
-| [43 · Server](layers/43-Server.md) | 47 个路由端点 + `/api/health`（含 checkpoints/rewind）、14 个 service、并发、`/side`、调度器、鉴权 | 7.6k 行 |
-| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、24 个斜杠命令、双通道 `/side`、`/undo` 回滚、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 12.8k 行 TS（含测试 19.7k） |
+| [43 · Server](layers/43-Server.md) | 50 个路由端点 + `/api/health`（含 checkpoints/rewind）、15 个 service、并发、`/side`、调度器、鉴权 | 8.0k 行 |
+| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、24 个斜杠命令、双通道 `/side`、`/runs` 项目任务、`/undo` 预览与确认、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 13.4k 行 TS（含测试 20.7k） |
 
 ### project —— 项目治理
 
@@ -143,9 +143,9 @@ graph LR
   session/无 profile 记录）。它不是第二个常驻 Agent，也不构成多 Agent 路由。
   **注意**：该能力已实现但未列入 profile 的 `tools.enabled`，默认对模型不可见——
   见 [24 · 子 Agent 委派](subsystems/24-子Agent委派.md)开头的状态说明。
-- 记忆是两个整体注入的视图，**没有**查询期检索、索引或 embedding。曾有的 episode
+- 共享用户偏好与按项目隔离的长期记忆是两个整体注入的视图，**没有**查询期检索、索引或 embedding。曾有的 episode
   与向量层已于 `b71be4b`（2026-08-08）移除。
 - Shell 是 Ink/React 终端客户端（`smith` 与 `smith doctor`）；`main` 上没有桌面端。
 - Server 注册 `agent`、`config` 与 `vault` 三组带鉴权的本地 API，外加一个免鉴权的
-  `/api/health` 探活端点（共 48 个端点）；不存在插件管理、团队会话或知识库 HTTP API。
+  `/api/health` 探活端点（共 51 个端点）；不存在插件管理、团队会话或知识库 HTTP API。
 - Smith 是 MCP client，支持 stdio 与 streamable HTTP；它不对外提供 MCP server。

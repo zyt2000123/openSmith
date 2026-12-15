@@ -26,6 +26,16 @@ def route_task(
     catalog: IdentityCatalog,
     *,
     identity_id: str | None = None,
+    forced_skill: str | None = None,
 ) -> RouteDecision:
-    """Resolve one request against the loaded identity catalog."""
-    return catalog.resolve(user_message, identity_id=identity_id)
+    """An explicit skill uses the session's capabilities before any keyword match."""
+    if not forced_skill:
+        return catalog.resolve(user_message, identity_id=identity_id)
+    identity = catalog.get(identity_id) if identity_id else catalog.default
+    allowed = identity.enabled_skills is None or forced_skill in identity.enabled_skills
+    if forced_skill == "grill-me" and allowed:
+        for owner in catalog.identities:
+            for route in owner.routes:
+                if route.id == "requirements-research" and route.pipeline == "requirements-research":
+                    return RouteDecision(owner, route.id, route.pipeline, score=1_000)
+    return RouteDecision(identity, "direct", None)

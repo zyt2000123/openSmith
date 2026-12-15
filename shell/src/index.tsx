@@ -7,7 +7,7 @@ import Spinner from "ink-spinner";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 
-import type { PendingApproval, SkillSummary } from "./api.js";
+import { type PendingApproval, projectCwd, type SkillSummary } from "./api.js";
 import { approvalDetails, approvalReason, approvalSummary, approvalTitle } from "./approval.js";
 import { NodeBridge } from "./bridge.js";
 import type { CodeHighlighter } from "./code-block.js";
@@ -42,7 +42,8 @@ import { MultiSelectList } from "./multi-select-list.js";
 import { PanelContainer } from "./panel-container.js";
 import { GHOST_BUDDY, HERO_HINTS, SMITH_LOGO } from "./presentation.js";
 import type { QueuedMessage } from "./queue.js";
-import { RunExplorerPanel } from "./run-panel.js";
+import { LastProjectTask, RunExplorerPanel } from "./run-panel.js";
+import { sanitizeTerminalText } from "./sanitize.js";
 import {
   buildLlmConfigInput,
   fieldValue,
@@ -54,6 +55,7 @@ import {
   setupFieldAt,
   setupFieldLabel,
   setupFields,
+  setupRequirement,
 } from "./setup.js";
 import {
   filterSkillMentions,
@@ -73,7 +75,7 @@ import { splitTranscript, type TranscriptEntry, type TranscriptViewMode } from "
 import { useWindowSize } from "./window-size.js";
 
 const SHELL_VERSION = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
-const PROJECT_CWD = path.resolve(process.env.SMITH_PROJECT_CWD?.trim() || process.cwd());
+const PROJECT_CWD = projectCwd();
 
 const store = createAppStore(loadHistory());
 const bridge = new NodeBridge(store);
@@ -179,6 +181,13 @@ function SetupPanel() {
       }
     >
       <Box flexDirection="column" marginTop={1}>
+        {config?.effective ? (
+          <Text color={MUTED}>
+            {sanitizeTerminalText(
+              `Active model · ${config.effective.model || "missing"} (${config.effective.sources.model}) · key ${config.effective.sources.api_key} · connection untested`,
+            )}
+          </Text>
+        ) : null}
         {fields.map((field) => (
           <Text key={field} color={field === activeField ? ACCENT : INFO}>
             {field === activeField ? ">" : " "}{" "}
@@ -473,6 +482,20 @@ function SkillMentionMenu({ items, selectedIndex }: { items: SkillSummary[]; sel
   );
 }
 
+function WelcomeMessages({ notice }: { notice: AppStore["welcomeNotice"] }) {
+  const recent = useS((state) =>
+    state.panel === "welcome" && !state.currentSession && state.activeChannel === "main"
+      ? state.projectRuns?.[0]
+      : null,
+  );
+  return (
+    <>
+      {recent ? <LastProjectTask item={recent} /> : null}
+      {notice ? <Text color={notice.tone === "error" ? ERROR : MUTED}>{notice.text}</Text> : null}
+    </>
+  );
+}
+
 function ShellContent({
   mode,
   panel,
@@ -500,6 +523,10 @@ function ShellContent({
   active: TranscriptEntry[];
   highlighter?: CodeHighlighter;
 }) {
+  const projectRuns = useS((state) => state.projectRuns);
+  const projectRunIndex = useS((state) => state.projectRunIndex);
+  const projectRunsError = useS((state) => state.projectRunsError);
+  const runView = useS((state) => state.runView);
   if (mode === "boot") {
     return (
       <Box>
@@ -515,13 +542,21 @@ function ShellContent({
 
   if (panel === "runs") {
     return (
-      <RunExplorerPanel runs={observabilityRuns} health={observabilityHealth} incidents={observabilityIncidents} />
+      <RunExplorerPanel
+        runs={observabilityRuns}
+        health={observabilityHealth}
+        incidents={observabilityIncidents}
+        projectRuns={projectRuns}
+        projectRunIndex={projectRunIndex}
+        projectRunsError={projectRunsError}
+        runView={runView}
+      />
     );
   }
 
   return (
     <>
-      {welcomeNotice ? <Text color={welcomeNotice.tone === "error" ? ERROR : MUTED}>{welcomeNotice.text}</Text> : null}
+      <WelcomeMessages notice={welcomeNotice} />
       {panel === "skill-actions" ? <SkillActionsPanel /> : null}
       {panel === "skills" ? <SkillsPanel /> : null}
       {panel === "skill-toggle" ? <SkillTogglePanel /> : null}
@@ -812,7 +847,10 @@ function ShellFooter(props: ShellFooterProps) {
       ) : null}
       <FooterInput {...props} />
       <StatusHud
-        model={props.selectedModelProfile || props.config?.model || "-"}
+        model={
+          props.selectedModelProfile ||
+          sanitizeTerminalText(props.config?.effective?.model || props.config?.model || "-")
+        }
         projectName={path.basename(PROJECT_CWD)}
         cwd={PROJECT_CWD}
         baseUrl={props.baseUrl}
@@ -998,19 +1036,15 @@ async function submitChat(
 async function submitSetup(
   value: string,
   activeField: ReturnType<typeof setupFieldAt>,
-  configHasApiKey: boolean,
   setupIndex: number,
   setupFlow: AppStore["setupFlow"],
 ): Promise<void> {
   const state = getState();
   if (activeField === "save") {
     const draft = state.setupDraft;
-    if (!draft.vendor.trim() || !draft.base_url.trim() || !draft.model.trim()) {
-      state.set({ statusLine: "Supplier name, base URL, and model required." });
-      return;
-    }
-    if (!draft.api_key.trim() && !configHasApiKey) {
-      state.set({ statusLine: "API key required." });
+    const required = setupRequirement(draft, state.config);
+    if (required) {
+      state.set({ statusLine: required });
       return;
     }
     try {
@@ -1024,7 +1058,7 @@ async function submitSetup(
 
   const draft =
     activeField === "provider"
-      ? setProvider(state.setupDraft, value)
+      ? setProvider(state.setupDraft, value, state.config)
       : setSetupField(state.setupDraft, activeField, value);
   if (!draft) {
     state.set({ statusLine: "Must be openai or anthropic." });
@@ -1180,15 +1214,9 @@ function SmithApp() {
   );
   const handleSetupSubmit = useCallback(
     (value: string) => {
-      void submitSetup(
-        value,
-        activeSetupField,
-        Boolean(config?.has_api_key || config?.routes?.interactive?.has_api_key),
-        setupIndex,
-        setupFlow,
-      );
+      void submitSetup(value, activeSetupField, setupIndex, setupFlow);
     },
-    [activeSetupField, config?.has_api_key, config?.routes?.interactive?.has_api_key, setupFlow, setupIndex],
+    [activeSetupField, setupFlow, setupIndex],
   );
 
   useShellInput({
