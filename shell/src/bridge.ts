@@ -31,6 +31,7 @@ import {
   listRunIncidents,
   listSessions,
   listSkills,
+  NOT_READY_STATUS,
   type ProjectRun,
   previewRewind,
   projectCwd,
@@ -40,6 +41,7 @@ import {
   type RunImprovementProposal,
   type RunState,
   resolveRunApproval,
+  resumeApiRequests,
   rewindSession,
   runDoctorProbe,
   type Session,
@@ -50,6 +52,7 @@ import {
   steerSession,
   streamMessage,
   streamRunResume,
+  suspendApiRequests,
   updateSessionModel,
 } from "./api.js";
 import { ensureLocalServer } from "./dev-server.js";
@@ -67,9 +70,6 @@ import {
   restartLatestTurn,
   restoreTranscript,
 } from "./transcript-state.js";
-
-/** Shown wherever a missing baseUrl blocks the action — always with the way back out. */
-const NOT_READY_STATUS = "Shell is not ready yet. Run /reconnect to retry the local server.";
 
 export function errorMessage(error: unknown): string {
   return sanitizeTerminalText(error instanceof Error ? error.message : String(error));
@@ -229,6 +229,7 @@ export class NodeBridge {
   private tokenStatsRequestId = 0;
   private observabilityRequestId = 0;
   private booting = false;
+  private serverNote?: string;
 
   constructor(private store: StoreApi<AppStore>) {}
 
@@ -287,6 +288,10 @@ export class NodeBridge {
   async steerMessage(text: string, skillName?: string): Promise<boolean> {
     const normalized = text.trim();
     if (!normalized) return false;
+    if (!this.s.baseUrl) {
+      this.s.set({ statusLine: NOT_READY_STATUS });
+      return false;
+    }
 
     // M9: Pin the originating channel before any async boundary so switching
     // between main and side mid-POST never cross-wires transcript or queue state.
@@ -416,6 +421,10 @@ export class NodeBridge {
   }
 
   async resolveApproval(approved: boolean): Promise<void> {
+    if (!this.s.baseUrl) {
+      this.s.set({ statusLine: NOT_READY_STATUS });
+      return;
+    }
     const pending = this.s.pendingApproval;
     if (!pending) {
       this.s.set({ statusLine: "No approval is waiting." });
@@ -454,11 +463,32 @@ export class NodeBridge {
       this.s.set({ statusLine: "Already reconnecting; waiting for the local server." });
       return;
     }
+    // Reconnecting on the idle channel must not interrupt a running turn on
+    // the other one or lose an approval, a queued message or a pending steer.
+    if (
+      this.s.inputLocked ||
+      this.activeRequests.main ||
+      this.activeRequests.side ||
+      this.steeringInFlight.main ||
+      this.steeringInFlight.side
+    ) {
+      this.s.set({ statusLine: "Wait for both chats to finish or cancel the running task before reconnecting." });
+      return;
+    }
     this.booting = true;
+    suspendApiRequests();
+    this.undoPreview = null;
+    this.s.set({
+      baseUrl: "",
+      agent: null,
+      welcomeNotice: null,
+      statusLine: this.s.mode === "boot" ? "Booting Smith…" : "Reconnecting…",
+    });
     try {
       const server = await ensureLocalServer();
+      resumeApiRequests();
+      this.serverNote = server.note;
       this.s.set({
-        baseUrl: server.baseUrl,
         statusLine: server.note ?? (server.started ? "Local server started." : "Connected to local server."),
       });
 
@@ -467,6 +497,9 @@ export class NodeBridge {
       if (!config.configured) {
         const setupDraft = createSetupDraft(config);
         this.s.set({
+          baseUrl: server.baseUrl,
+          welcomeNotice: server.note ? { text: server.note, tone: "error" } : null,
+          chatDraft: this.s.inputValue,
           mode: "setup",
           setupFlow: "initial",
           setupDraft,
@@ -481,20 +514,23 @@ export class NodeBridge {
 
       await this.hydrateShell(server.baseUrl);
     } catch (error) {
+      suspendApiRequests();
       const message = errorMessage(error);
       this.s.set({
+        baseUrl: "",
+        agent: null,
         mode: "chat",
         panel: "welcome",
         statusLine: `Boot failed: ${message}`,
         // Without a baseUrl every other command dead-ends, so name the way back out.
-        welcomeNotice: { text: `${message}\nFix the problem, then run /reconnect to retry.`, tone: "error" },
+        welcomeNotice: { text: `${message}\nFix the problem, then press Ctrl+R or run /reconnect.`, tone: "error" },
       });
     } finally {
       this.booting = false;
     }
   }
 
-  async hydrateShell(baseUrl: string, bootNotes: string[] = []): Promise<void> {
+  async hydrateShell(baseUrl: string): Promise<void> {
     const config = this.s.config;
     if (!config) throw new Error("LLM configuration is unavailable.");
 
@@ -514,12 +550,13 @@ export class NodeBridge {
 
     this.s.set({ projectRuns: recent, projectRunIndex: 0, projectRunsError: null });
     this.s.hydrate({
+      baseUrl,
       agent,
       sessions,
       skills,
       mcpServers: this.s.mcpServers,
       config,
-      notices: [...bootNotes, ...warnings],
+      notices: this.serverNote ? [this.serverNote, ...warnings] : warnings,
     });
   }
 

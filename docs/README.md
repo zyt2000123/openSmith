@@ -46,6 +46,7 @@ graph LR
 | 目的 | 从哪读起 | 事实来源 |
 | --- | --- | --- |
 | 安装、运行、第一次对话 | [02 · 快速上手](guide/02-快速上手.md) | 仓库 [README](../README.md)、各包 manifest |
+| 常驻后端、登录自启与任务恢复 | [日常操作](guide/02-快速上手.md) §6 · [修复与第二轮审查](analysis/2026-12-18-smith-daemon-regression.md) · [首轮反例](analysis/2026-12-18-smith-daemon-review.md) | [Shell](layers/44-Shell.md) §10、[Server](layers/43-Server.md) §5–6、§10 |
 | 理解产品边界与非目标 | [01 · 产品定位](guide/01-产品定位.md) | Shell/Server 入口 |
 | 理解分层与一次 Run | [10 · 系统架构](architecture/10-系统架构.md) → [11 · 全链路白盒地图](architecture/11-全链路白盒地图.md) | `server/app/main.py`、`engine/execution/` |
 | 看不懂某个词 | [12 · 术语表](architecture/12-术语表.md) | 仓库 [CONTEXT.md](../CONTEXT.md) |

@@ -9,4 +9,10 @@ if (process.argv[2] === "doctor") {
   process.exit(exitCode);
 }
 
+if (process.argv[2] === "daemon") {
+  const { runDaemonCli } = await import("../dist/daemon.js");
+  const result = await runDaemonCli(process.argv.slice(3));
+  if (result !== "attach") process.exit(result);
+}
+
 await import("../dist/index.js");

@@ -16,6 +16,7 @@ import {
   buildSlashItems,
   filterSlash,
   parseSkill,
+  prepareSubmission,
   runShellCommand,
   type SlashItem,
   selectedSlashItem,
@@ -537,7 +538,12 @@ function ShellContent({
   }
 
   if (mode === "setup") {
-    return <SetupPanel />;
+    return (
+      <>
+        {welcomeNotice ? <Text color={WARNING}>{welcomeNotice.text}</Text> : null}
+        <SetupPanel />
+      </>
+    );
   }
 
   if (panel === "runs") {
@@ -965,23 +971,6 @@ async function submitWhileBusy(
   }
 }
 
-async function submitSlashCommand(
-  input: string,
-  hasExplicitSkill: boolean,
-  slashMenuOpen: boolean,
-  slashItems: SlashItem[],
-  slashIndex: number,
-  exit: () => void,
-): Promise<boolean> {
-  if (!input.startsWith("/") || hasExplicitSkill) return false;
-
-  // A highlighted palette entry wins over the raw text so a partial command still runs.
-  const selected = selectedSlashItem(input, slashMenuOpen, slashItems, slashIndex);
-  rememberSubmittedInput(input);
-  await runShellCommand(selected?.command ?? input, { bridge, exit, getState, workingDir: PROJECT_CWD });
-  return true;
-}
-
 async function submitChat(
   value: string,
   panel: AppStore["panel"],
@@ -996,17 +985,9 @@ async function submitChat(
   skillMentionIndex: number,
   exit: () => void,
 ): Promise<void> {
-  if (!acceptsComposerSubmission(panel)) {
-    // The list panels keep accepting characters, so Enter looked broken: it was
-    // rejected here without a word, leaving the user to discover on their own
-    // that the composer has to be cleared with Esc first.
-    if (value.trim()) {
-      getState().set({ statusLine: "Press Esc to leave this panel before sending a message." });
-    }
-    return;
-  }
-  const input = value.trim();
-  if (!input) return;
+  const submission = prepareSubmission(getState(), value, panel, slashMenuOpen, slashItems, slashIndex);
+  if (!submission) return;
+  const { input, command } = submission;
 
   if (completeSkillMentionSelection(skillMentionMenuOpen, skillMentions, skillMentionIndex)) return;
 
@@ -1025,12 +1006,16 @@ async function submitChat(
     return;
   }
 
-  if (await submitSlashCommand(input, Boolean(explicitSkill), slashMenuOpen, slashItems, slashIndex, exit)) return;
+  if (command && !explicitSkill) {
+    rememberSubmittedInput(input);
+    await runShellCommand(command, { bridge, exit, getState, workingDir: PROJECT_CWD });
+    return;
+  }
 
   rememberSubmittedInput(input);
   if (skill) getState().set({ pendingSkill: null });
   const accepted = await bridge.sendMessage(payload, skill?.name);
-  if (!accepted) getState().set({ inputValue: input });
+  if (!accepted && !getState().inputValue) getState().set({ inputValue: value, pendingSkill });
 }
 
 async function submitSetup(

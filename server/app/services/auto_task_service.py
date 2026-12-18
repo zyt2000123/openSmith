@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -12,17 +13,17 @@ from engine.observability.trace_store import _redact_secrets_in_text
 
 from ..schemas.auto_task import (
     MAX_RETRIES_CAP,
-    MIN_INTERVAL_SECONDS,
     AutoTaskCreate,
     AutoTaskUpdate,
     AutoTaskOut,
     AutoTaskRunOut,
 )
-from ..infrastructure.repositories.auto_task_repo import AutoTaskRepo
+from ..infrastructure.repositories.auto_task_repo import ACTIVE_TASK_IDS, PLAN_FIELDS, AutoTaskRepo
+from ..infrastructure.runtime_ownership import finish_cleanup
 from ..infrastructure.repositories.agent_profile_repo import AgentProfileRepo
 from ..infrastructure.repositories.session_repo import SessionRepo
 from .engine_runtime import build_engine_runtime, load_runtime_identity_catalog
-from ..utils.cron import next_cron_time, next_interval_time
+from ..utils.cron import next_task_time
 
 log = logging.getLogger(__name__)
 _RETRY_BASE_DELAY_SECONDS = 60
@@ -43,6 +44,8 @@ _MAX_CONCURRENT_RUNS = 4
 # request and per scheduler tick, so an instance would drop its strong reference
 # and let the event loop garbage-collect a run that is still going.
 _BACKGROUND_RUNS: set[asyncio.Task] = set()
+# A task cancelled before its first bytecode cannot run an async finally.
+_UNSTARTED: dict[asyncio.Task, tuple[AutoTaskRepo, str, str]] = {}
 
 # Reserved-but-not-yet-started slots.  start_auto_task checks len(_BACKGROUND_RUNS)
 # against the cap and then awaits a DB claim before adding the task, so two
@@ -64,9 +67,11 @@ def _release_run_slot() -> None:
     _RESERVED_SLOTS = max(0, _RESERVED_SLOTS - 1)
 
 
-def _forget_background_run(job: asyncio.Task) -> None:
+def _forget_background_run(job: asyncio.Task, task_id: str) -> None:
     """Release the finished job and retrieve its exception so asyncio stays quiet."""
     _BACKGROUND_RUNS.discard(job)
+    _UNSTARTED.pop(job, None)
+    ACTIVE_TASK_IDS.discard(task_id)
     if not job.cancelled() and job.exception() is not None:
         log.error("Detached auto task run failed", exc_info=job.exception())
 
@@ -84,14 +89,19 @@ def _redact_error_text(exc: BaseException) -> str:
 async def cancel_background_runs() -> None:
     """Cancel detached runs at shutdown.
 
-    A cancelled run leaves its task at status='running'; _reset_stuck_auto_tasks()
-    in the schema migration resets exactly that on the next startup, so there is
-    no extra bookkeeping to do here.
+    Each active run attempts to record cancellation and release its own lease.
+    Startup and later scheduler polls recover expired leases after a hard exit.
     """
     jobs = list(_BACKGROUND_RUNS)
+    unstarted = list(_UNSTARTED.values())
     for job in jobs:
         job.cancel()
     await asyncio.gather(*jobs, return_exceptions=True)
+    for repo, task_id, token in unstarted:
+        try:
+            await repo.release_unstarted(task_id, token)
+        except Exception:
+            log.exception("Failed to release unstarted reservation %s", task_id)
 
 
 class AutoTaskService:
@@ -145,12 +155,18 @@ class AutoTaskService:
         # Recalculate next_run_at if trigger changed
         new_type = updates.get("trigger_type", existing["trigger_type"])
         new_config = updates.get("trigger_config", existing["trigger_config"])
-        if "trigger_type" in updates or "trigger_config" in updates:
+        plan_changed = any(key in updates and updates[key] != existing.get(key) for key in PLAN_FIELDS)
+        attempts = existing.get("retry_count", 0)
+        cancel_retry = attempts and (plan_changed or updates.get("max_retries", MAX_RETRIES_CAP) < attempts)
+        if "trigger_type" in updates or "trigger_config" in updates or cancel_retry:
             updates["next_run_at"] = self._require_next_run(new_type, new_config)
+        if plan_changed or cancel_retry:
+            updates["retry_count"] = 0
 
-        row = await self.repo.update(task_id, updates)
+        row = await self.repo.update(task_id, updates, expected=existing)
         if row is None:
-            # Deleted by a concurrent request between the existence check and the update.
+            if await self.repo.get(task_id) is not None:
+                raise HTTPException(409, "Task schedule changed. Reload it before applying this edit.")
             raise HTTPException(404, "Auto task not found")
         return AutoTaskOut(**row)
 
@@ -160,6 +176,8 @@ class AutoTaskService:
             raise HTTPException(404, "Auto task not found")
         deleted = await self.repo.delete(task_id)
         if not deleted:
+            if await self.repo.get(task_id) is not None:
+                raise HTTPException(409, "Task is running or has an undelivered reply. Retry after it finishes.")
             raise HTTPException(404, "Auto task not found")
 
     # ── Trigger / Run ──
@@ -197,34 +215,39 @@ class AutoTaskService:
         if not _reserve_run_slot():
             return None
         try:
-            return await self._start_claimed(task)
+            return await self._start_claimed(task, due_at=task.get("next_run_at"))
         finally:
             _release_run_slot()
 
-    async def _start_claimed(self, task: dict) -> AutoTaskRunOut | None:
+    async def _start_claimed(self, task: dict, *, due_at: str | None = None) -> AutoTaskRunOut | None:
         """Claim and detach; the caller already holds a reserved run slot."""
-        claim = await self._claim(task)
-        if claim is None:
+        task_id = task["id"]
+        if task_id in ACTIVE_TASK_IDS:
             return None
-        run, lease_token = claim
-        job = asyncio.create_task(self._execute(task, run, lease_token))
-        _BACKGROUND_RUNS.add(job)
-        job.add_done_callback(_forget_background_run)
-        return AutoTaskRunOut(**run)
+        ACTIVE_TASK_IDS.add(task_id)
+        detached = False
+        try:
+            claim = await self.repo.claim_for_run(task, due_at=due_at)
+            if claim is None:
+                return None
+            current, token, run = claim
+            job = asyncio.create_task(self._execute(current, run, token))
+            _BACKGROUND_RUNS.add(job)
+            _UNSTARTED[job] = self.repo, task_id, token
+            job.add_done_callback(lambda done: _forget_background_run(done, task_id))
+            detached = True
+            return AutoTaskRunOut(**run)
+        finally:
+            if not detached:
+                ACTIVE_TASK_IDS.discard(task_id)
 
-    async def _claim(self, task: dict) -> tuple[dict, str] | None:
-        lease_token = await self.repo.claim_running(task["id"])
-        if lease_token is None:
-            return None
-        return await self.repo.create_run(task["id"]), lease_token
-
-    async def _execute(self, task: dict, run: dict, lease_token: str) -> AutoTaskRunOut:
-        """Execute: create a session, send the instruction to engine, save the run."""
+    async def _execute(self, task: dict, run: dict, lease_token: str) -> AutoTaskRunOut | None:
+        """Only failures before an engine result are eligible for execution retries."""
         task_id = task["id"]
         agent_id = task["agent_id"]
-        trigger_type = task["trigger_type"]
-        trigger_config = task["trigger_config"]
-        run_finalized: dict | None = None
+        _UNSTARTED.pop(asyncio.current_task(), None)
+        session_id = uuid.uuid4().hex[:12]
+        entered = False
 
         # If the lease is lost mid-run (renewal failed: another worker reclaimed
         # the task, or the process is shutting down) the engine turn MUST stop:
@@ -249,21 +272,13 @@ class AutoTaskService:
             identity_id = load_runtime_identity_catalog().resolve(
                 task["instruction"]
             ).identity_id
-            session = await self.session_repo.create(
-                agent_id,
-                f"[自动] {task['title']}",
-                identity_id,
-            )
-
-            await self.session_repo.add_message(
-                session["id"], "user", task["instruction"]
-            )
-
-            runtime, services = build_engine_runtime(
-                agent_id,
-                profile_name,
-                session_id=session["id"],
-            )
+            runtime, services = build_engine_runtime(agent_id, profile_name, session_id=session_id)
+            entered = await self.repo.enter_run(task, run["id"], lease_token, session_id, identity_id)
+            if not entered:
+                # The instruction, working directory or schedule changed after
+                # claim. Leave any still-due work to a fresh poll.
+                await self.repo.release_unstarted(task_id, lease_token)
+                return None
             try:
                 result = await asyncio.wait_for(
                     engine_reply_with_runtime(
@@ -281,201 +296,107 @@ class AutoTaskService:
                 raise RuntimeError(
                     f"auto task timed out after {_TASK_EXECUTION_TIMEOUT_SECONDS}s"
                 ) from None
-            reply_text = result.text
-
-            await self.session_repo.add_message(
-                session["id"], "assistant", reply_text
-            )
-
-            # Compute the next slot from completion time, not start time: an
-            # interval/cron task whose execution outlives its schedule must not
-            # be immediately due again.  Read the current schedule so an edit made
-            # mid-run takes effect now instead of one stale cycle later.
-            next_run = await self._next_run_from_current_config(
-                task_id, trigger_type, trigger_config
-            )
-            finished = await self.repo.finish_run(
-                run["id"],
-                "completed",
-                reply_text,
-                auto_task_id=task_id,
-                lease_token=lease_token,
-            )
-            if finished is None:
-                # Lease was lost between renewal and finish (another worker
-                # reclaimed the task).  The side effects already happened, so
-                # record this worker's own run as completed for an accurate
-                # history (the row is per-worker; the task itself belongs to
-                # the new owner).
-                finished = await self.repo.finish_run(
-                    run["id"], "completed", reply_text, force=True
-                )
-            if finished is None:
-                log.warning(
-                    "Auto task %s run %s not recorded: lease no longer held",
-                    task_id,
-                    run["id"],
-                )
-                finished = {
-                    **run,
-                    "status": "completed",
-                    "output": reply_text,
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                }
-            run_finalized = finished
-            try:
-                lease_released = await self.repo.finish_task(
-                    task_id,
-                    "idle",
-                    next_run,
-                    lease_token,
-                    retry_count=0,
-                )
-            except Exception:
-                # Bookkeeping failure after the run was recorded as completed.
-                # Never downgrade the run to failed or reschedule a retry, which
-                # would re-apply the engine's side effects; release the lease
-                # best-effort so the task is not stuck 'running' until expiry.
-                log.exception("failed to finalize auto task %s after completion", task_id)
-                lease_released = False
-                try:
-                    await self.repo.finish_task(
-                        task_id, "idle", next_run, lease_token, retry_count=0
-                    )
-                except Exception:
-                    log.warning(
-                        "auto task %s lease was not released; it will expire and be reclaimed",
-                        task_id,
-                        exc_info=True,
-                    )
-            if not lease_released:
-                # Either another worker reclaimed the task (inherent to the lease
-                # design) or a retry above failed; either way this run is final.
-                log.warning("Auto task %s lease was lost after completion", task_id)
-            return AutoTaskRunOut(**run_finalized)
-
         except asyncio.CancelledError:
-            # Lease was lost mid-run (or shutdown cancelled the run). Another
-            # worker may own the task, so finish_task must NOT run (we no longer
-            # hold the token).  If the run already completed (side effects fully
-            # applied, run_finalized set) never downgrade it to failed; a late
-            # cancellation landing after completion must not erase the outcome.
-            # Otherwise mark the run failed even though the lease is gone — the
-            # run row is this worker's own, and leaving it 'running' would make
-            # it a phantom row forever (the lease reset only reclaims expired
-            # tasks, not live-lease ones).
-            if run_finalized is None:
-                try:
-                    await self.repo.finish_run(
-                        run["id"],
-                        "failed",
-                        "",
-                        error="auto task lease was lost",
-                        auto_task_id=task_id,
-                        lease_token=lease_token,
-                        force=True,
-                    )
-                except Exception:
-                    log.warning(
-                        "failed to mark auto task run %s failed after lease loss",
-                        run["id"],
-                        exc_info=True,
-                    )
-                # Release the task lease best-effort.  If we still own it (e.g.
-                # cancelled by a shutdown or an unrecoverable renewal error),
-                # the task must go back to idle instead of re-executing after
-                # the lease expires; if another worker reclaimed it, this is a
-                # no-op.
-                try:
-                    next_run = await self._next_run_from_current_config(
-                        task_id, trigger_type, trigger_config
-                    )
-                    await self.repo.finish_task(
-                        task_id, "idle", next_run, lease_token, retry_count=0
-                    )
-                except Exception:
-                    log.warning(
-                        "failed to release auto task %s lease on cancellation",
-                        task_id,
-                        exc_info=True,
-                    )
-            raise
-
-        except Exception as exc:
-            if run_finalized is not None:
-                # Defensive: the success path returns before any later statement,
-                # but never turn a completed run into a failed one.
-                log.exception("unexpected error after auto task %s completed", task_id)
-                return AutoTaskRunOut(**run_finalized)
-            log.exception("Auto task %s failed", task_id)
-            is_scheduled = trigger_type != "manual"
-            retry_count = int(task.get("retry_count") or 0) + 1 if is_scheduled else 0
-            max_retries = min(MAX_RETRIES_CAP, max(0, int(task.get("max_retries", 2) or 0)))
-            retry_status = "failed"
-            if is_scheduled and retry_count <= max_retries:
-                retry_status = "idle"
-                retry_at = self._retry_next_run(retry_count)
+            if entered:
+                await finish_cleanup(self._record_outcome(
+                    task, run, lease_token, error="auto task interrupted", cancelled=True,
+                ))
             else:
-                # Non-retryable failure: schedule the next slot from now so a
-                # task whose execution outlived its interval does not immediately
-                # loop through failure again.  Honor a schedule edited mid-run.
-                retry_at = await self._next_run_from_current_config(
-                    task_id, trigger_type, trigger_config
-                )
-            # Record the run failure BEFORE releasing the task lease.  finish_run's
-            # lease gate requires status=='running' with this token; finishing the
-            # task first nulls the token, so the gated write would return None and
-            # leave the run row a phantom 'running' with error=NULL forever — the
-            # exact defect the success and cancellation paths already avoid.
-            error_text = _redact_error_text(exc)
-            finished = await self.repo.finish_run(
-                run["id"],
-                "failed",
-                "",
-                error=error_text,
-                auto_task_id=task_id,
-                lease_token=lease_token,
-            )
-            if finished is None:
-                # The lease was genuinely lost mid-run (another worker reclaimed
-                # the task).  This run row is still this worker's own to finalize,
-                # so force past the gate — force only touches our run row, never
-                # the task the new owner now holds.  Mirrors the success and
-                # cancellation paths.
-                finished = await self.repo.finish_run(
-                    run["id"], "failed", "", error=error_text, force=True
-                )
-            if finished is None:
-                # Even the forced write found the row already non-'running' (a late
-                # cancellation finalized it).  Do not blow up the detached task over
-                # bookkeeping; report the outcome from what we know.
-                log.warning(
-                    "Auto task %s run %s failure not recorded: run already finalized",
-                    task_id,
-                    run["id"],
-                )
-                finished = {
-                    **run,
-                    "status": "failed",
-                    "error": error_text,
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                }
-            finished_task = await self.repo.finish_task(
-                task_id,
-                retry_status,
-                retry_at,
-                lease_token,
-                retry_count=retry_count if retry_status == "idle" else 0,
-            )
-            if not finished_task:
-                log.warning("Auto task %s lease was lost before failure handling", task_id)
-            return AutoTaskRunOut(**finished)
+                await finish_cleanup(self.repo.release_unstarted(
+                    task_id, lease_token, cancelled_before_dispatch=session_id,
+                ))
+            raise
+        except Exception as exc:
+            log.exception("Auto task %s failed", task_id)
+            return await finish_cleanup(self._record_outcome(
+                task, run, lease_token, error=_redact_error_text(exc),
+            ))
+        else:
+            # Keep delivery and lease bookkeeping outside the execution retry
+            # handler. A late cancellation must join the save before shutdown.
+            return await finish_cleanup(self._record_outcome(
+                task, run, lease_token, output=result.text, session_id=session_id,
+            ))
         finally:
             lease_renewal.cancel()
             try:
                 await lease_renewal
             except asyncio.CancelledError:
                 pass
+
+    async def _record_outcome(
+        self, task: dict, run: dict, token: str, *,
+        output: str = "", session_id: str | None = None,
+        error: str | None = None, cancelled: bool = False,
+    ) -> AutoTaskRunOut:
+        """Persist one terminal result, then deliver it and advance this lease."""
+        task_id = task["id"]
+        status = "completed" if error is None else "failed"
+        # The saved output and pending destination form one durable record.
+        # If this write fails, leave the entered lease for conservative
+        # recovery. Never retry a successful engine call to repair storage.
+        for attempt in range(2):
+            try:
+                finished = await self.repo.finish_run(
+                    run["id"], status, output, error=error, auto_task_id=task_id,
+                    lease_token=token, delivery_session_id=session_id,
+                )
+                if finished is None:
+                    finished = await self.repo.finish_run(
+                        run["id"], status, output, error=error, force=True,
+                        delivery_session_id=session_id,
+                    )
+                break
+            except Exception:
+                if attempt:
+                    raise
+                log.exception("Retrying storage of auto task result %s", run["id"])
+        if finished is None:
+            raise RuntimeError("Auto task run no longer exists")
+        if finished.get("delivery_pending"):
+            try:
+                await self.session_repo.deliver_reply(run["id"])
+                finished["delivery_pending"] = False
+            except Exception:
+                log.exception("Auto task %s reply is pending delivery", task_id)
+
+        for attempt in range(2):
+            try:
+                await self._release_lease(task, token, status, cancelled=cancelled)
+                break
+            except Exception:
+                log.exception("Failed to release auto task %s after %s", task_id, status)
+                if attempt:
+                    log.warning("Auto task %s will be reconciled on lease expiry", task_id)
+        return AutoTaskRunOut(**finished)
+
+    async def _release_lease(self, task: dict, token: str, outcome: str, *, cancelled: bool) -> None:
+        task_id = task["id"]
+        # Compare-and-swap covers edits even between reading the latest plan
+        # and writing the next slot. Never write a stale retry limit or time.
+        for _ in range(3):
+            current = await self.repo.get(task_id)
+            if not current or current.get("lease_token") != token:
+                return
+            trigger = current["trigger_type"]
+            retry = 0
+            status = "idle"
+            if outcome == "failed" and not cancelled:
+                status = "failed"
+                limit = min(MAX_RETRIES_CAP, max(0, int(current.get("max_retries", 2))))
+                attempt = int(current.get("retry_count", 0)) + 1
+                # A retry belongs to the failed instruction and slot. An edit
+                # must never run a new instruction early on the old backoff.
+                unchanged = all(task.get(key) == current.get(key) for key in PLAN_FIELDS)
+                if unchanged and trigger != "manual" and current.get("enabled", True) and attempt <= limit:
+                    retry, status = attempt, "idle"
+            next_run = (self._retry_next_run(retry) if retry
+                        else self._calc_next_run(trigger, current["trigger_config"]))
+            if await self.repo.finish_task(
+                task_id, status, next_run, token, retry_count=retry, expected=current,
+            ):
+                return
+        log.warning("Auto task %s schedule kept changing; retaining the live plan", task_id)
 
     async def list_runs(self, agent_id: str, task_id: str) -> list[AutoTaskRunOut]:
         row = await self.repo.get(task_id)
@@ -493,6 +414,13 @@ class AutoTaskService:
         block every other due task, the memory maintenance that follows, and the
         next tick.  The old return value counted due rows rather than claims.
         """
+        failed = 0
+        for run_id in await self.repo.pending_deliveries():
+            try:
+                await self.session_repo.deliver_reply(run_id)
+            except Exception:
+                failed += 1
+                log.exception("Scheduled reply delivery failed for run %s", run_id)
         due = await self.repo.list_due_tasks()
         started = 0
         for index, task in enumerate(due):
@@ -509,7 +437,12 @@ class AutoTaskService:
                 if await self.start_auto_task(task) is not None:
                     started += 1
             except Exception:
+                failed += 1
                 log.exception("Scheduler failed to start task %s", task["id"])
+        if failed:
+            # Finish attempting other tasks before propagating the partial
+            # failure to SchedulerProgress. Empty or saturated polls are fine.
+            raise RuntimeError(f"Scheduler had {failed} dispatch or delivery error(s), {started} started")
         return started
 
     async def _renew_lease_until_finished(
@@ -560,51 +493,13 @@ class AutoTaskService:
 
     # ── helpers ──
 
-    @staticmethod
-    def _next_run(trigger_type: str, trigger_config: str) -> str | None:
-        """Strict: propagates why an expression cannot produce a next run time."""
-        if trigger_type == "manual":
-            return None
-        now = datetime.now(timezone.utc)
-        if trigger_type == "cron":
-            return next_cron_time(trigger_config, after=now).isoformat()
-        if trigger_type == "interval":
-            seconds = int(trigger_config)
-            if seconds < MIN_INTERVAL_SECONDS:
-                raise ValueError(
-                    f"interval must be at least {MIN_INTERVAL_SECONDS}s"
-                )
-            return next_interval_time(seconds, after=now).isoformat()
-        return None
-
     @classmethod
     def _calc_next_run(cls, trigger_type: str, trigger_config: str) -> str | None:
         """Tolerant: _execute reschedules from a stored row it cannot reject."""
         try:
-            return cls._next_run(trigger_type, trigger_config)
+            return next_task_time(trigger_type, trigger_config)
         except (ValueError, TypeError, OverflowError):
             return None
-
-    async def _next_run_from_current_config(
-        self, task_id: str, fallback_type: str, fallback_config: str
-    ) -> str | None:
-        """Compute the next slot from the task's CURRENT schedule, not the snapshot.
-
-        trigger_type/trigger_config are captured at claim time, so a schedule the
-        user edits while the run is in flight would be silently overwritten on
-        completion by a value derived from the stale snapshot — the new schedule
-        would not take effect for one more old cycle (up to the old cron period).
-        Re-read the row and honor its current schedule (including a switch to
-        'manual', which stops the task); fall back to the snapshot only if the
-        task was deleted mid-run.
-        """
-        try:
-            current = await self.repo.get(task_id)
-        except Exception:
-            current = None
-        if not current:
-            return self._calc_next_run(fallback_type, fallback_config)
-        return self._calc_next_run(current["trigger_type"], current["trigger_config"])
 
     @classmethod
     def _require_next_run(cls, trigger_type: str, trigger_config: str) -> str | None:
@@ -617,7 +512,7 @@ class AutoTaskService:
         bookkeeping.
         """
         try:
-            return cls._next_run(trigger_type, trigger_config)
+            return next_task_time(trigger_type, trigger_config)
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(422, f"invalid {trigger_type} trigger_config: {exc}") from exc
 

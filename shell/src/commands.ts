@@ -1,4 +1,4 @@
-import type { SkillSummary } from "./api.js";
+import { NOT_READY_STATUS, type SkillSummary } from "./api.js";
 import { errorMessage, type NodeBridge } from "./bridge.js";
 import { LIFECYCLE_HOOKS } from "./hooks.js";
 import { createSetupDraft, fieldValue, setupFieldAt } from "./setup.js";
@@ -246,6 +246,34 @@ export function acceptsComposerSubmission(panel: Panel): boolean {
   return panel === "welcome" || panel === "chat";
 }
 
+/** Check before consuming input, history or an armed skill. */
+function canSubmitInput(state: AppStore, input: string): boolean {
+  if (state.baseUrl || /^\/(?:reconnect|exit|help|back|compact|hooks)(?:\s|$)/.test(input)) return true;
+  state.set({ statusLine: NOT_READY_STATUS });
+  return false;
+}
+
+export function prepareSubmission(
+  state: AppStore,
+  value: string,
+  panel: Panel,
+  slashMenuOpen: boolean,
+  items: SlashItem[],
+  index: number,
+) {
+  const input = value.trim();
+  if (!input) return;
+  if (!acceptsComposerSubmission(panel)) {
+    state.set({ statusLine: "Press Esc to leave this panel before sending a message." });
+    return;
+  }
+  const command = input.startsWith("/")
+    ? (selectedSlashItem(input, slashMenuOpen, items, index)?.command ?? input)
+    : null;
+  if (!canSubmitInput(state, command ?? input)) return;
+  return { input, command };
+}
+
 export function parseSkill(raw: string, skills: SkillSummary[]): { skill: SkillSummary; prompt: string } | null {
   const match = raw.trim().match(/^\/skill\s+(\S+)(?:\s+([\s\S]+))?$/);
   if (!match) return null;
@@ -478,7 +506,6 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
     await context.bridge.promoteSideChat(title);
   },
   "/reconnect": async (_args, context) => {
-    context.getState().set({ statusLine: "Reconnecting…", welcomeNotice: null });
     await context.bridge.boot();
   },
   "/clear": async (_args, context) => {
@@ -493,6 +520,7 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
 };
 
 export async function runShellCommand(raw: string, context: CommandContext): Promise<void> {
+  if (context.getState().mode === "chat" && !canSubmitInput(context.getState(), raw.trim())) return;
   const [command, ...args] = raw.trim().split(/\s+/);
   const handler = command ? COMMAND_HANDLERS[command] : undefined;
   if (handler) {

@@ -103,3 +103,4 @@ class AutoTaskRunOut(BaseModel):
     started_at: str
     finished_at: str | None = None
     error: str | None = None
+    delivery_pending: bool = False

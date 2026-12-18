@@ -394,7 +394,7 @@ graph LR
 
 ## 5. 自动任务：四道并发防线
 
-`auto_task_service.py`（630 行）是这一层最复杂的部分。
+`auto_task_service.py` 协调手动触发和定时执行，两条路径共享并发名额。
 
 ```mermaid
 flowchart TD
@@ -439,15 +439,7 @@ _BACKGROUND_RUNS: set[asyncio.Task] = set()
 
 ### 5.3 租约续期的重试
 
-```python
-_LEASE_RENEW_INTERVAL_SECONDS = 60
-# Transient renewal errors (SQLITE_BUSY, connection hiccups) are retried before
-# the lease is treated as lost; an immediately-cancelled healthy run would leave
-# the task to be re-executed after expiry (double cost).
-_LEASE_RENEW_RETRIES = 3
-```
-
-一次 `SQLITE_BUSY` 不该杀掉一个健康的运行——因为杀掉之后任务会在租约过期后**再跑一遍**，成本翻倍。
+执行者每 60 秒续租，遇到短暂的 SQLite 写入冲突会重试。重试耗尽或所有权已转移时，执行者会取消正在进行的模型调用。记录结果和释放任务时都会核对租约标识。
 
 ### 5.4 四个并发常量
 
@@ -474,68 +466,54 @@ def _redact_error_text(exc: BaseException) -> str:
 
 一个 httpx 异常可能把完整请求 URL（含 `?api_key=...`）回显出来，而这段文本会**落库并被后续 API 返回**。
 
-### 5.6 关闭时不做额外记账
+### 5.6 主动停止与崩溃恢复
 
-```python
-async def cancel_background_runs() -> None:
-    """A cancelled run leaves its task at status='running'; _reset_stuck_auto_tasks()
-    in the schema migration resets exactly that on the next startup, so there is
-    no extra bookkeeping to do here."""
-```
+`cancel_background_runs()` 取消并等待后台任务，释放尚未开始的预留。启动和轮询会调用 `recover_expired_auto_tasks()`，回收租约缺失或已过期的任务。快速重启后仍有效的租约等待到期。`ACTIVE_TASK_IDS` 从认领开始保护本进程的活跃任务，时钟跳过 15 分钟后轮询也不会误收，手动重复触发返回 409。
 
-**复用已有的启动恢复逻辑**，而不是在关闭路径上再写一遍状态清理。关闭路径是最容易被中断的地方，代码越少越好。
+| 最后一次持久化状态 | 恢复动作 |
+|---|---|
+| 预留成功，`entered=0` | 释放租约，保留原到期时间。仅预留不增加执行次数。 |
+| 已提交会话、用户指令和 `entered=1` | 从这里开始可能产生外部效果。失去执行者后结束旧记录并跳过该时段。旧版没有进入标记的记录按已进入处理。 |
+| 结果已保存，汇总未提交 | 按租约标识核对历史，修复 `run_count` 和 `last_run_at`，后续轮询不会重复计数。已修改的未来计划保留。 |
+| 结果已保存，`delivery_pending=true` | 每次轮询先补写回复。`SessionRepo.deliver_reply()` 以完成时间写入助手消息，在同一事务中清除待投递目标。原会话被删除后不重建。 |
+
+引擎成功后，`finish_run()` 先保存输出和目标会话。写会话失败不消耗执行重试次数。若连结果本身都无法落盘，保留进入执行的记录供租约恢复，无法承诺恢复未保存的文本。模型或工具执行失败仍可按计划重试，外部操作需要自行保证幂等。历史状态无法证明第三方操作是否成功。
+
+任务写入使用 `task_transaction()` 的独立 SQLite 连接与 `BEGIN IMMEDIATE`。异常或取消会回滚。恢复还会核对租约及计划，由 `retire_interrupted_auto_task_runs` 在同一次更新中结束旧记录。删除运行中或仍有待补写结果的任务返回 409，避免级联删除丢失记录。见[第二轮审查](../analysis/2026-12-18-smith-daemon-regression.md)。
 
 ---
 
 ## 6. 调度器
 
-`scheduler.py` 只有 53 行：
+`run_scheduler()` 启动时立即检查一次，此后每隔 60 秒分别检查任务轮询和记忆维护。两者在同一个 `asyncio.TaskGroup` 中独立运行，每种工作最多同时执行一轮。上一轮轮询卡住或抛错时，记忆维护仍能按时启动。维护耗时较长时，轮询也能继续。`AutoTaskService.tick()` 认领到期任务并交给后台执行，不等待模型完成。单独调用 `run_scheduler_tick()` 时，默认先轮询，再等待本轮维护完成。
 
-```python
-TICK_INTERVAL = 60  # seconds
+记忆维护按项目串行执行。编译和 Dream 分别检查重试冷却期，同一项目中一项等待重试时，另一项到期后仍可执行。单个项目失败不会跳过其他项目。停机时取消维护并等待正在进行的 `services.close()` 完成，然后才能关闭数据库并释放运行权。
 
-async def run_scheduler() -> None:
-    while True:
-        try:
-            count = await run_scheduler_tick()
-        except asyncio.CancelledError:
-            raise                       # 取消要传播
-        except Exception:
-            log.exception(...)          # 其它异常吞掉，继续循环
-        await asyncio.sleep(TICK_INTERVAL)
-```
+`SchedulerProgress` 只属于本次服务生命周期。健康探测读取单调时钟，不刷新进度，不返回项目名或异常原文。调度器未退出时，按下列顺序报告首个匹配的 `degraded` 原因：
 
-每个 tick 做两件事：
+| 原因 | 触发条件 | 恢复条件 |
+|---|---|---|
+| `dispatch_overdue` | 距上次轮询结束或服务初始化达到 180 秒 | 轮询返回或抛错后重新判断 |
+| `retrying` | 连续至少 3 次轮询抛错 | 一次正常返回即可，即使没有到期任务 |
+| `memory_overdue` | 活跃维护批次 35 分钟没有进入下一阶段 | 开始下一个项目、进入清理或批次结束 |
+| `memory_retrying` | 自上次返回 `True` 以来至少 3 批维护失败 | 维护批次返回 `True` 清零，返回 `None` 保持计数 |
 
-```mermaid
-flowchart LR
-    T["run_scheduler_tick()"] --> A["AutoTaskService.tick()<br/>跑到期的自动任务"]
-    T --> B["run_memory_maintenance_tick()<br/>记忆增量编译"]
-    B -.->|"没完成"| W["log.warning"]
-```
+维护计时从扫描开始，在每个项目开始和进入清理时重置。调度器按 35 分钟判断进度停滞。[空闲维护钩子](../subsystems/21-记忆系统.md)每个项目也有 35 分钟的执行预算。后台任务的模型耗时不计入轮询时间。
 
-**记忆维护也挂在调度器上**，注释解释了为什么：
-
-> Retry due memory maintenance **even when no new conversation arrives**.
-
-`run_memory_maintenance_tick` 仅枚举到期的项目目录。一个项目维护出错时仍会继续下一个，未归属的旧目录不参加。
-
-`run_scheduler_tick()` 被单独拆出来的理由写在 docstring 里：**"split out for deterministic tests"**——测试可以调一次 tick 而不用跑无限循环。
-
-异常处理的两个分支是标准的后台循环写法：`CancelledError` 必须传播（否则关不掉），其它异常必须吞掉（否则一次瞬时错误会杀死调度器）。
+`AutoTaskService.tick()` 遇到单项启动或补写错误时继续尝试其他任务，最后向调度器报告本轮失败。没有到期任务、并发已满或别人已认领都属于正常轮询。维护结束后重新扫描待办。仍有就绪或冷却中的项目时返回 `None`，保留失败计数。
 
 ---
 
 ### 6.1 自带的 cron 解析器
 
-`server/app/utils/cron.py`（167 行）不依赖任何第三方库。支持标准五字段：
+`server/app/utils/cron.py` 按 UTC 计算自动任务的下次执行时间，支持五字段表达式。
 
 ```
 minute hour day_of_month month day_of_week
   0-59  0-23     1-31     1-12      0-7
 ```
 
-每个字段是逗号分隔的项，每项可以是 `*`、单值、`a-b` 范围，任一形式都能带 `/step`。月份接受 `JAN`-`DEC`，星期接受 `SUN`-`SAT`。
+每个字段是逗号分隔的项，每项可以是 `*`、单值或 `a-b` 范围。只有通配符和范围能带 `/step`。月份接受 `JAN`-`DEC`，星期接受 `SUN`-`SAT`。
 
 | 表达式 | 含义 |
 |---|---|
@@ -657,7 +635,7 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
     return after + timedelta(seconds=seconds)
 ```
 
-固定间隔触发，三行。它和 cron 的区别是**基准点**：cron 对齐到墙钟（`*/5` 总在 :00 :05 :10 触发），间隔则从上次执行时间往后推。前者适合"每天早上九点"，后者适合"每隔十分钟检查一次"——后者不会因为某次执行慢了而累积漂移。
+cron 对齐 UTC 时钟，`*/5 * * * *` 的计划时刻在每小时的第 0、5、10 分钟等。普通成功路径下，固定间隔从本次完成时刻往后推，长任务会推迟下一次计划。实际启动还受轮询周期与并发槽位影响。`next_task_time()` 对自动任务统一执行至少 60 秒的间隔约束。
 
 `seconds <= 0` 直接拒绝：0 会导致立即重复触发的忙循环，负数则会让下次执行时间落在过去，被调度器当成"已到期"无限触发。
 
@@ -670,7 +648,7 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
 | `continuity_service` | 260 | 按项目列出任务、对比文件、校验恢复范围 |
 | `session_service` | 1306 | 主会话与 `/side` 旁路会话、`/steer` 中途纠偏、SSE 流翻译、并发锁、上下文压缩 |
 | `token_stats_service` | 910 | Token 统计、trace 增量导入、generation 落库与成本估算 |
-| `auto_task_service` | 630 | 自动任务生命周期、槽位预留与租约并发 |
+| `auto_task_service` | 525 | 自动任务生命周期、槽位预留与租约并发 |
 | `config_service` | 629 | LLM 配置读写校验、中转模型发现与 `sandbox:` 沙箱配置校验 |
 | `agent_service` | 387 | 单 Smith 档案聚合门面与 Doctor 诊断封装 |
 | `engine_runtime` | 227 | 引擎装配、LLM 客户端缓存、MCP 会话池 |
@@ -681,7 +659,7 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
 | `observability_service` | 85 | 可观测数据查询 |
 | `vault_service` | 62 | 本地凭据库 `VaultStore` 写接口与元数据列表（不返回明文） |
 | `agent_profile_service` | 59 | 档案文件初始化 |
-| `scheduler` | 75 | 后台 60 秒调度循环（自动任务 + 记忆空闲维护） |
+| `scheduler` | 151 | 后台 60 秒调度循环（自动任务 + 记忆空闲维护） |
 
 ### 7.1 `agent_service` 是门面
 
@@ -845,7 +823,7 @@ def _streaks(active_dates: list[date]) -> tuple[int, int]:
 
 | 仓库 | 表 |
 |---|---|
-| `session_repo` | `sessions`、`messages` |
+| `session_repo` | `sessions`、`messages`，补写自动任务回复时还访问 `auto_task_runs` |
 | `agent_profile_repo` | `agent_profiles` |
 | `auto_task_repo` | `auto_tasks`、`auto_task_runs` |
 
@@ -853,9 +831,9 @@ def _streaks(active_dates: list[date]) -> tuple[int, int]:
 
 **不为只有一个消费方的表建仓库**，这是一个务实的取舍。
 
-### 8.1 `session_repo`：19 个方法里的两组
+### 8.1 `session_repo` 的会话所有权与消息操作
 
-`SessionRepo` 有 19 个方法，其中两组值得看：
+下列两组方法处理会话归属和消息顺序。
 
 **① 所有权在方法名里。**
 
@@ -885,121 +863,28 @@ async def get_messages_before(session_id, ...)
 
 **③ `is_current_turn` 和 `replace_interrupted_reply`** 负责校验与事务替换。续跑期间旧答复仍可读，详见 §4.7–4.8。
 
-### 8.2 `auto_task_repo`：租约的三个方法
+### 8.2 `auto_task_repo` 的租约检查
 
-```python
-async def claim_running(self, task_id: str) -> str | None      # 认领，返回 lease_token
-async def renew_lease(self, task_id: str, lease_token: str) -> bool
-async def finish_task(self, ...)
-```
+`list_due_tasks()` 在恢复过期租约后按 `next_run_at, created_at, id` 升序返回到期任务。并发名额有 4 个，未认领的任务保留到期时间。`claim_for_run()` 在同一事务中核对到期时间、认领租约、读取最新配置并预留一条运行记录。手动触发同样先核对旧租约。
 
-`claim_running()` 返回 `str | None`——**`None` 表示没抢到**（别的进程先认领了）。这个返回值就是分布式锁的获取结果。
-
-`renew_lease(task_id, lease_token)` 要求带上 token：**只有持有当前租约的那个进程才能续期**。一个已经被抢走的任务续期会返回 `False`，执行方据此知道自己该退出了。
-
-`list_due_tasks()` 是调度器每 60 秒调的那个查询。
-
-`_row_to_dict` 是唯一的静态方法——把 `aiosqlite.Row` 转成普通 dict，避免 Row 对象泄漏到 service 层。
+`enter_run()` 在调用引擎前再次比对指令、目录、启用状态、计划和租约。若不一致，释放尚未执行的预留。`renew_lease()` 和 `finish_task()` 都要求匹配租约标识。收尾时按最新计划与重试上限计算下一次时间，写回时核对读取快照，冲突后最多尝试三次。连续冲突保留当前计划，等租约恢复。修改计划或指令会取消过时的重试，冲突的并发更新返回 409。恢复策略见 §5.6。
 
 ---
 
 ## 9. 启动与关闭
 
-```mermaid
-sequenceDiagram
-    participant U as uvicorn
-    participant L as lifespan
-    participant DB as SQLite
-    participant OB as Observability
-    participant SC as Scheduler
+`lifespan` 先独占数据目录。常驻模式等实例身份与接口通过校验后，再调用 `_prepare_runtime()` 初始化令牌和数据库，处理失效的临时会话，加载身份配置并恢复中断记录。确认完成后，调度器和使用独立连接的用量统计回填并行运行。普通临时服务直接初始化。
 
-    U->>L: 启动
-    L->>L: get_local_token()
-    L->>DB: get_app_db() → 建表 + 迁移
-    L->>L: load_runtime_identity_catalog(force=True)<br/>校验身份声明的资产
-    L->>OB: RunStateStore.recover_interrupted()
-    L->>OB: _reconcile_startup_observability()
-    L->>DB: TokenStatsService().sync_from_traces()
-    L->>OB: set_default_generation_sink(...)
-    L->>SC: asyncio.create_task(run_scheduler())
-    Note over L: yield —— 服务运行中
-    U->>L: 关闭
-    L->>OB: set_default_generation_sink(None)
-    L->>SC: scheduler_task.cancel() + await
-    L->>L: cancel_background_runs()
-    L->>L: close_shared_llm_clients()
-    L->>L: close_audit_chains()
-    L->>DB: close_db()
-```
+### 9.1 关闭顺序
 
-关闭顺序的依赖链（见 [03 · 架构总览](../architecture/10-系统架构.md) §8.1）：**运行中的任务 → 它们用的客户端 → 审计链头 → 数据库连接**。
+`_activate_runtime()` 按依赖顺序向 `AsyncExitStack` 登记清理操作。`_shutdown_runtime()` 先等待可能仍在初始化的协程结束，再逆序清理。
 
-启动时的 `_reconcile_startup_observability()` 处理"崩在写 trace 之后、写 summary 之前"这个窗口——这是 [03 · 架构总览](../architecture/10-系统架构.md) §9.2 讲过的。
+1. 取消并等待调度器和统计回填。调度器也会等待轮询、记忆维护与维护服务的清理。
+2. 移除默认用量记录回调，取消并等待后台自动任务。
+3. 调用 `MemoryMaintenanceService.cancel_background_tasks()`，仅清理当前 profile 下的会话记忆编译和 Dream。已开始的文件写入会在释放锁之前完成。未完成标记留给下次轮询。
+4. 关闭共享模型客户端，封存审计链头，关闭数据库。最后释放数据目录，允许新实例接管。依赖关系见[系统架构](../architecture/10-系统架构.md) §8.1，审计链头的作用见 [Common 基础设施](40-Common.md) §6.10。
 
----
-
-### 9.1 关闭顺序不能改
-
-`lifespan` 的关闭段有六步，**每一步的位置都由依赖关系决定**：
-
-```python
-set_default_generation_sink(None)        # ① 先摘掉用量记录 sink
-scheduler_task.cancel()                  # ② 停调度器
-await scheduler_task                     # ③ 等它真的停（吞 CancelledError）
-await cancel_background_runs()           # ④ 排空脱离的后台 run
-await close_shared_llm_clients()         # ⑤ 关 LLM 客户端
-close_audit_chains()                     # ⑥ 封存审计链
-await close_db()                         # ⑦ 关数据库
-```
-
-```mermaid
-flowchart TD
-    A["① 摘 generation sink"] --> B["② 取消调度器"]
-    B --> C["③ await 调度器真正停止"]
-    C --> D["④ cancel_background_runs()"]
-    D --> E["⑤ close_shared_llm_clients()"]
-    E --> F["⑥ close_audit_chains()"]
-    F --> G["⑦ close_db()"]
-
-    D -.->|"必须在 ⑤ 之前<br/>否则 run 用的客户端<br/>被抽走"| E
-    F -.->|"必须在所有 run<br/>结束之后，否则封存的<br/>链头会被后续追加打破"| G
-
-    style D fill:#fff3cd
-    style F fill:#fff3cd
-```
-
-两处注释直接写出了顺序约束：
-
-**④ 必须在 ⑤ 之前。**
-
-```python
-# Detached auto-task runs outlive the request and the tick that started them,
-# so drain them before the LLM clients they are still using go away.
-```
-
-自动任务的 run 是**脱离式**的——启动它的 HTTP 请求早就返回了，触发它的调度 tick 也早就结束了，但 run 本身还在跑。如果先关 LLM 客户端，这些还活着的 run 下一次调用模型时会拿到一个已关闭的 httpx client，报出一堆和真实原因无关的错误。
-
-**⑥ 的位置是唯一定义良好的边界。**
-
-```python
-# Anchor the audit chain head at the only boundary where it is well
-# defined: no run is still appending to the install-wide log.  A rollback
-# of the sealed log is then detectable on the next verification.
-```
-
-审计链的封存（`seal()`）要记下"此刻的链头是谁"。这个断言只有在**没有任何 run 还在往日志里追加**的时候才成立——所以必须排在 ④ 之后。如果提前封存，之后又有 run 追加了几条，下次校验会看到链长过锚点，报成回滚（见 [13 · Common 基础设施](40-Common.md) §6.10 的误报问题）。
-
-`await scheduler_task` 那里显式吞掉 `CancelledError`：
-
-```python
-scheduler_task.cancel()
-try:
-    await scheduler_task
-except asyncio.CancelledError:
-    pass
-```
-
-`cancel()` 只是**请求**取消，任务可能还在 `await` 中间。必须 `await` 它才能确保真的停了——而 `await` 一个被取消的任务会抛 `CancelledError`，这是预期行为，不是错误。少了这个 `await`，关闭流程会在调度器还在跑的时候继续往下走，可能出现"调度器启动了一个新 run，而 LLM 客户端正在被关闭"的竞态。
+`finish_cleanup()` 在重复取消时也会等待同一项清理操作完成。调度器异常退出不会跳过其他清理步骤。
 
 ### 9.2 启动的两处 best-effort
 
@@ -1047,11 +932,22 @@ app.add_middleware(
 
 ---
 
-## 10. `/api/health` 的两个字段
+## 10. `/api/health` 与启动确认
+
+**可选登录服务。** `infrastructure/login_service.py` 只处理当前用户的注册。macOS 的 `~/Library/LaunchAgents/io.opensmith.daemon.plist` 设置 `RunAtLoad` 和 `KeepAlive.SuccessfulExit=false`。Linux 的 `$XDG_CONFIG_HOME/systemd/user/io.opensmith.daemon.service` 使用 `Restart=on-failure`，配置根目录默认为 `~/.config`。两端均由系统直接监管前台工作进程，进程异常退出后的重启间隔设为 15 秒。Linux 额外限制 120 秒内最多 5 次启动。
+
+首次 `enable` 检查端口和已有服务，登记绝对路径，用 `daemon/login.sha256` 保存注册文件路径及内容的摘要。管理器或就绪检查失败时尝试回滚新注册。校验不匹配时不改动注册文件。`stop` 正常关闭后撤下本次会话中的服务，保留下次登录的注册。`disable` 同时删除已核实归属的注册。日常管理见[快速上手](../guide/02-快速上手.md)。
+
+`installed()` 验证文件与回执。`status` 分别报告进程、注册、系统登录策略和管理器的加载或激活状态。macOS 查询 `launchctl print-disabled` 和 `print`，Linux 查询 `systemctl --user is-enabled` 和 `show`。无法确认时提示 `unknown`。手动 `start` 或 `restart` 保留登录策略，只有 `enable` 尝试修复已被关闭的自启。
+
+已暂停的服务重新启动前会预检端口。若就绪失败，控制器尝试撤销本次发起的激活。已有服务正在重试时只观察，不主动中断，并提示可用 `stop` 取消重试。停用超时或回执不匹配时保留注册并提示核实原路径、状态和重试方式。
+
+**运行权与端口分离。** 普通启动和常驻启动都通过 `main.py::lifespan` 在数据根目录上申请非阻塞独占锁（`infrastructure/runtime_ownership.py`）。只有持有者可以初始化认证、打开数据库、恢复中断任务和启动调度器。退出时，即使调度器报错也要等统计回填清理完毕，再关闭客户端、审计链和数据库，最后释放目录锁。生命周期协程收到重复取消时，仍然等待同一项清理任务完成，再向调用方传递取消或清理错误。主连接与回填连接的目录初始化在工作线程中执行，取消等待不会停止已经开始的文件写入；退出路径会等该线程完成。竞争失败者不能执行持有者的清理代码。旧版本没有此保护，升级时应先退出旧后端。
 
 ```python
 return {
-    "status": "ok",
+    "status": status,
+    "scheduler": scheduler,
     "version": "0.2.0",
     "started_at": _STARTED_AT,
     "stale": _running_stale_code(),
@@ -1059,7 +955,11 @@ return {
 }
 ```
 
-注释把两个非显然字段的用途讲清楚了：
+新守护进程在 `starting` 时已占有数据目录，但仅支持健康探测和 OpenAPI 等启动检查。业务请求在认证前返回 503，避免创建令牌。只有终端或系统服务的校验进程确认后才初始化认证和数据库、恢复中断任务。初始化成功并回执后才切换到 `ok`、启动调度与统计回填。初始化失败会向控制器报错并释放运行权。普通临时后端仍在启动时直接初始化。
+
+`/api/health` 区分 HTTP 可达和调度器存活。正常运行时为 `ok` / `running`；调度器意外抛错、返回、取消时为 `degraded` / `failed`、`exited`、`cancelled`。接口不返回异常原文。启动交接与按计划停机分别报告 `starting` 和 `stopping`。单次轮询异常不等同于调度器退出。协程还在运行时也会检查轮询与维护进度（见 §6）；`running` 不保证每项任务都成功。
+
+另两个字段用于判断代码版本和进程身份：
 
 > 两个独立的启动器关注点，都是必需的：`stale` 告诉一个 shell 它的 server 正在跑比工作树更旧的代码，`nonce` 回显启动器提供的值，这样一个 shell 能把自己的进程和一个赢得同一个端口的外来进程区分开。缺失（手工启动的 server）→ null，启动器视为"不是我的"。
 
@@ -1129,7 +1029,7 @@ nonce 处理的是启动竞争：shell 启动后端时会设一个环境变量 `
 
 ```mermaid
 flowchart TD
-    A["shell 启动后端<br/>SMITH_SERVER_NONCE=abc123"] --> B["探测 :8000/api/health"]
+    A["shell 启动后端<br/>SMITH_SERVER_NONCE=abc123"] --> B["探测 :8140/api/health"]
     B --> C{"nonce 是什么"}
     C -->|"abc123"| D["✓ 是我启动的那个"]
     C -->|"其他值"| E["✗ 别人的 server<br/>赢得了这个端口"]
@@ -1140,7 +1040,7 @@ flowchart TD
     style F fill:#fff3cd
 ```
 
-为什么需要它：两个 shell 同时启动，都想占 8000 端口，只有一个能成功。失败的那个如果只检查"端口上有没有服务在响应"，会误以为是自己启动成功了，然后把生命周期管理（包括退出时关闭）绑到一个**别人的进程**上。
+两个 Shell 同时尝试绑定默认端口 8140 时，只有一个能成功。启动器核对 nonce，避免将另一个进程的响应误认作自己的子进程就绪。
 
 `or None` 那一段让手工启动的服务器（没设环境变量）返回 `null` 而不是空字符串——启动器把 `null` 当成"不是我的"，于是不会去管理一个用户自己起的服务器。这个默认方向是对的：**宁可不管，也不要误杀用户手动启动的进程**。
 
@@ -1198,7 +1098,7 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 **④ 每一处并发都有注释解释竞态。** 会话锁的引用计数、自动任务的槽预留、`_BACKGROUND_RUNS` 的模块级作用域——三处都写清了"不这么做会发生什么"。
 
-**⑤ 关闭路径复用启动恢复。** 取消的运行留在 `running` 状态，下次启动的 `_reset_stuck_auto_tasks()` 收拾。**关闭路径最容易被中断，代码越少越好。**
+**⑤ 崩溃恢复要覆盖快速重启。** 启动时尚未到期的租约会在之后的轮询中再次检查，避免中断的任务一直显示运行中。
 
 **⑥ 错误文本落库前脱敏。** 因为它会被 API 返回给任何已鉴权的调用方。
 
@@ -1238,7 +1138,7 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 ## 13. 测试锁住了什么
 
-`server/tests/` 收集 34 个测试文件、330 项用例，其中 5 项真实模型冒烟测试需要主动启用。
+`server/tests/` 收集 39 个测试文件、494 项用例，其中 5 项真实模型冒烟测试需要主动启用。
 
 ### 13.1 续跑、撤销与项目边界
 
@@ -1266,14 +1166,14 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 | `trigger_returns_while_the_engine_turn_is_still_running` | 触发立即返回，不等 run 结束 |
 | `scheduler_tick_starts_due_tasks_without_waiting_for_them` | 调度 tick 不阻塞在任务上 |
 
-中间三条构成一组"记账不能丢"的保证：租约丢失、收尾异常、失败路径——三种情况下运行结果都必须被正确写下。这是因为自动任务是**无人值守**的，一次没记上的失败可能几天都没人发现。
+`test_auto_task_recovery.py` 的 23 项用例使用真实 SQLite，覆盖时钟跳跃、写入中断、回复补写、事务回滚、配置竞态、旧库迁移和高频调度，见 §5.6。
 
 调度相关的两条：
 
 | 测试 | 行为 |
 |---|---|
 | **`success_schedules_next_run_from_completion_not_start`** | 下次执行从**完成时刻**算，不是开始时刻 |
-| `schedule_edited_mid_run_takes_effect_on_completion` | 运行中改了调度，完成时才生效 |
+| `schedule_edited_mid_run_takes_effect_on_completion` | 完成时按最新配置排期，读取后再编辑由条件写入和重读保护 |
 
 第一条避免了一个漂移问题：如果从开始时刻算，一个执行时间超过间隔的任务会立刻触发下一次，最终排队堆积。从完成时刻算保证两次执行之间至少间隔一个周期。
 
@@ -1281,7 +1181,7 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 ### 13.3 鉴权与所有权
 
-`test_auth.py` 7 个测试覆盖 §3 的本地令牌机制。所有权检查则散布在各 service 测试里，命名有统一模式：
+`test_auth.py` 的 9 项用例覆盖本地令牌、统计回填和启动时的任务恢复。下面两项服务测试分别检查会话和自动任务的归属。
 
 - `list_messages_rejects_a_session_not_owned_by_the_agent`
 - `auto_task_mutations_reject_a_task_owned_by_another_agent`
@@ -1290,9 +1190,13 @@ grep -rhoE '@router\.(get|post|put|patch|delete)' server/app/routers/*.py | wc -
 
 ### 13.4 冒烟与回归
 
-`test_e2e_smoke.py` 只有 1 个测试，但它跑通一条完整链路：建 agent → 建会话 → 发消息 → 收 SSE → 查历史。数量上不起眼，作用是**捕获集成层面的断裂**——各单元测试都过但拼起来不工作的情况。这类断裂通常出在契约的两侧各自演进：service 改了返回结构、路由还按旧字段取值，两边的单元测试都用各自的假数据，谁也发现不了。冒烟测试用真实的组装路径跑一遍，是唯一能捕获这种"各自都对、拼起来错"的手段。它跑得慢、覆盖窄，但覆盖的恰好是单元测试结构性看不到的那一层。
+`test_e2e_smoke.py` 用真实模型运行写入、编辑、无需工具的问答、读取和追加 5 个场景。测试检查工作目录中的文件变化和工具调用记录，并限制每个场景的调用次数。设置 `AGENT_SMITH_E2E=1` 才会执行，可能产生费用。
 
-`test_health_nonce.py` 3 个测试守着 §10.3 的端口竞争识别，`test_scheduler.py` 1 个守着调度器主循环，`test_session_schema.py` / `test_schema_identity.py` 各 1 个守着数据库 schema 与身份表的结构约束。
+`test_daemon.py` 的 32 项用例检查常驻服务的启动、复用、停止、日志和故障处理。`test_runtime_ownership.py` 的 16 项用例检查数据目录独占、启动确认与退出清理。`test_scheduler.py` 的 20 项用例覆盖独立调度、维护冷却、告警和恢复。
+
+`test_login_service.py` 的 61 项用例使用隔离目录和模拟的用户服务管理器检查注册、回滚、授权回执和正常停机。`test_daemon_scheduling.py` 用真实后端、SQLite 和离线模型验证控制器退出后的调度与重启。
+
+`test_health_nonce.py` 的 3 项用例检查 §10.3 的启动标识。`test_session_schema.py` 和 `test_schema_identity.py` 分别检查工作目录校验和已有会话的身份绑定迁移。
 
 ---
 

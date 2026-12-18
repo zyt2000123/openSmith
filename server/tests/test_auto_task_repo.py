@@ -1,13 +1,204 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import importlib
 
 import aiosqlite
 import pytest
+import pytest_asyncio
 
 from app.infrastructure import schema as schema_module
 from app.infrastructure.repositories.auto_task_repo import AutoTaskRepo
+
+
+@pytest.fixture(autouse=True)
+def memory_transactions(monkeypatch):
+    # These unit fixtures use :memory: databases. File-based transaction
+    # boundaries are exercised independently in test_auto_task_recovery.py.
+    from app.infrastructure.repositories import auto_task_repo
+
+    @asynccontextmanager
+    async def transaction():
+        db = await auto_task_repo.get_app_db()
+        try:
+            yield db
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+
+    monkeypatch.setattr(auto_task_repo, "task_transaction", transaction)
+
+
+@pytest_asyncio.fixture
+async def recovery_db(monkeypatch):
+    async with aiosqlite.connect(":memory:") as db:
+        db.row_factory = aiosqlite.Row
+        await schema_module.ensure_schema(db)
+
+        async def get_db():
+            return db
+
+        monkeypatch.setattr("app.infrastructure.repositories.auto_task_repo.get_app_db", get_db)
+        yield db
+
+
+async def _interrupted_run(repo, *, trigger="interval", enabled=True):
+    now = datetime.now(timezone.utc)
+    task = await repo.create("smith", {
+        "title": "report", "instruction": "prepare", "working_dir": "/tmp/project",
+        "trigger_type": trigger, "trigger_config": {"manual": "", "interval": "3600", "cron": "0 * * * *"}[trigger],
+        "enabled": enabled,
+        "next_run_at": None if trigger == "manual" else (now - timedelta(hours=1)).isoformat(),
+    })
+    token = await repo.claim_running(task["id"])
+    run = await repo.create_run(task["id"])
+    return task["id"], token, run["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("trigger", "enabled"), [("manual", True), ("interval", False), ("cron", True)])
+async def test_poll_recovers_leases_that_were_live_at_startup(recovery_db, trigger, enabled):
+    repo = AutoTaskRepo()
+    task_id, token, run_id = await _interrupted_run(repo, trigger=trigger, enabled=enabled)
+    await schema_module.ensure_schema(recovery_db)  # Relaunch before the lease expires.
+    assert await repo.list_due_tasks() == []
+    assert (await repo.get(task_id))["lease_token"] == token
+    assert (await repo.list_runs(task_id))[0]["status"] == "running"
+
+    await repo.update(task_id, {"lease_until": "2000-01-01T00:00:00+00:00"})
+    before = datetime.now(timezone.utc)
+    assert await repo.list_due_tasks() == [], "the interrupted slot must not replay"
+    current = await repo.get(task_id)
+    assert current["status"] == "idle"
+    assert current["lease_token"] is None and current["lease_until"] is None
+    assert current["enabled"] is enabled
+    if trigger == "manual":
+        assert current["next_run_at"] is None
+    else:
+        assert datetime.fromisoformat(current["next_run_at"]) > before
+    (run,) = await repo.list_runs(task_id)
+    assert run["id"] == run_id and run["status"] == "failed"
+    assert run["finished_at"] and "interrupt" in run["error"]
+    assert await repo.list_due_tasks() == []
+    assert await repo.get(task_id) == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup", [True, False])
+async def test_recovery_does_not_replay_an_already_completed_run(recovery_db, startup):
+    repo = AutoTaskRepo()
+    task_id, token, run_id = await _interrupted_run(repo)
+    # Power loss after output was saved, before finish_task advanced the schedule.
+    await repo.finish_run(run_id, "completed", "saved", auto_task_id=task_id, lease_token=token)
+    await repo.update(task_id, {"lease_until": None})
+    if startup:
+        await schema_module.ensure_schema(recovery_db)
+    assert await repo.list_due_tasks() == []
+    (run,) = await repo.list_runs(task_id)
+    assert (run["status"], run["output"]) == ("completed", "saved")
+    task = await repo.get(task_id)
+    assert task["status"] == "idle"
+    assert datetime.fromisoformat(task["next_run_at"]) > datetime.now(timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_explicit_reclaim_closes_only_the_previous_run(recovery_db):
+    repo = AutoTaskRepo()
+    task_id, old, old_run = await _interrupted_run(repo)
+    await repo.update(task_id, {"lease_until": None})
+    new = await repo.claim_running(task_id)
+    assert new and new != old
+    assert await repo.create_run(task_id, lease_token=old) is None
+    new_run = await repo.create_run(task_id, lease_token=new)
+    assert await repo.list_due_tasks() == []
+    runs = {row["id"]: row["status"] for row in await repo.list_runs(task_id)}
+    assert runs == {old_run: "failed", new_run["id"]: "running"}
+    assert (await repo.get(task_id))["lease_token"] == new
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["renew", "reclaim", "reschedule"])
+async def test_new_owner_renewal_or_schedule_edit_beats_stale_recovery(recovery_db, monkeypatch, change):
+    repo = AutoTaskRepo()
+    task_id, token, old_run = await _interrupted_run(repo)
+    await repo.update(task_id, {"lease_until": None})
+    read = recovery_db.execute_fetchall
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+
+    async def read_then_change(*args, **kwargs):
+        rows = await read(*args, **kwargs)
+        if args[0].startswith("SELECT 1 FROM auto_tasks"):
+            return rows  # Only interleave after reading the actual lease snapshot.
+        monkeypatch.setattr(recovery_db, "execute_fetchall", read)
+        if change == "renew":
+            assert await repo.renew_lease(task_id, token)
+        elif change == "reclaim":
+            new = await repo.claim_running(task_id)
+            assert new and await repo.create_run(task_id, lease_token=new)
+        else:
+            await repo.update(task_id, {"next_run_at": future})
+        return rows
+
+    monkeypatch.setattr(recovery_db, "execute_fetchall", read_then_change)
+    assert await repo.list_due_tasks() == []
+    current = await repo.get(task_id)
+    runs = {row["id"]: row["status"] for row in await repo.list_runs(task_id)}
+    assert current["status"] == "running"
+    if change == "reclaim":
+        assert current["lease_token"] != token
+        assert runs[old_run] == "failed" and list(runs.values()).count("running") == 1
+    else:
+        assert current["lease_token"] == token
+        assert runs == {old_run: "running"}
+    if change == "reschedule":
+        assert await repo.list_due_tasks() == []
+        current = await repo.get(task_id)
+        assert current["status"] == "idle" and current["next_run_at"] == future
+
+
+@pytest.mark.asyncio
+async def test_poll_snapshot_cannot_reclaim_a_recovered_slot(recovery_db):
+    repo = AutoTaskRepo()
+    task_id, _, _ = await _interrupted_run(repo)
+    previous = (await repo.get(task_id))["next_run_at"]
+    await repo.update(task_id, {"lease_until": None})
+    assert await repo.claim_running(task_id, due_at=previous) is None
+    assert await repo.list_due_tasks() == []
+    assert await repo.claim_running(task_id, due_at=previous) is None
+
+
+@pytest.mark.asyncio
+async def test_crash_before_creating_any_run_keeps_the_unstarted_slot_due(recovery_db):
+    repo = AutoTaskRepo()
+    task = await repo.create("smith", {
+        "title": "report", "instruction": "prepare", "working_dir": "/tmp/project",
+        "trigger_type": "interval", "trigger_config": "3600",
+        "next_run_at": "2000-01-01T00:00:00+00:00",
+    })
+    token = await repo.claim_running(task["id"], due_at=task["next_run_at"])
+    await repo.update(task["id"], {"lease_until": None})
+    assert await repo.create_run(task["id"], lease_token=token) is None
+    (pending,) = await repo.list_due_tasks()
+    assert pending["next_run_at"] == task["next_run_at"]
+    assert await repo.claim_running(task["id"], due_at=task["next_run_at"])
+
+
+@pytest.mark.asyncio
+async def test_expiry_and_interrupted_run_are_one_atomic_write(recovery_db):
+    repo = AutoTaskRepo()
+    task_id, token, _ = await _interrupted_run(repo)
+    await repo.update(task_id, {"lease_until": None})
+    await recovery_db.execute(
+        "CREATE TRIGGER refuse_recovery BEFORE UPDATE ON auto_task_runs "
+        "BEGIN SELECT RAISE(ABORT, 'cannot save history'); END"
+    )
+    with pytest.raises(aiosqlite.IntegrityError, match="cannot save history"):
+        await repo.list_due_tasks()
+    await recovery_db.commit()  # A concurrent writer on the shared connection.
+    assert (await repo.get(task_id))["lease_token"] == token
+    assert (await repo.list_runs(task_id))[0]["status"] == "running"
 
 
 @pytest.mark.asyncio

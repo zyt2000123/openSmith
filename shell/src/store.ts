@@ -174,6 +174,8 @@ export type AppState = {
   lastToolCallId: string | null;
   modelPicker: ModelPickerState | null;
   inputValue: string;
+  /** Chat text parked while setup uses the composer for configuration fields. */
+  chatDraft: string;
   inputHistory: string[];
   historyIndex: number;
   historyDraft: string;
@@ -210,14 +212,7 @@ export type AppActions = {
   resetChat: () => void;
   clearChat: () => void;
   startFreshSession: () => void;
-  hydrate: (opts: {
-    agent: AgentProfile;
-    sessions: Session[];
-    skills: SkillSummary[];
-    mcpServers: McpServer[];
-    config: LlmConfig;
-    notices?: string[];
-  }) => void;
+  hydrate: (opts: HydrateOptions) => void;
 };
 
 export type AppStore = AppState & AppActions;
@@ -227,6 +222,7 @@ export const TRANSCRIPT_LIMIT = 200;
 export const TRANSCRIPT_TRIM_TARGET = 150;
 
 type HydrateOptions = {
+  baseUrl: string;
   agent: AgentProfile;
   sessions: Session[];
   skills: SkillSummary[];
@@ -239,6 +235,7 @@ function hydrateShellState(state: AppState, options: HydrateOptions): Partial<Ap
   const notices = options.notices ?? [];
   const hasWarnings = notices.some((notice) => notice.includes("unavailable") || notice.includes("could not"));
   return {
+    baseUrl: options.baseUrl,
     agent: options.agent,
     sessions: options.sessions,
     skills: options.skills,
@@ -246,7 +243,8 @@ function hydrateShellState(state: AppState, options: HydrateOptions): Partial<Ap
     config: options.config,
     mode: "chat",
     panel: state.transcript.length > 0 ? "chat" : "welcome",
-    inputValue: "",
+    inputValue: state.mode === "setup" ? state.chatDraft : state.inputValue,
+    chatDraft: "",
     welcomeNotice: notices.length > 0 ? { text: notices.join("\n"), tone: hasWarnings ? "error" : "info" } : null,
     statusLine: hasWarnings
       ? "Ready, with warnings. Type / for commands."
@@ -568,6 +566,7 @@ export function createAppStore(initialHistory: string[] = []) {
     lastToolCallId: null,
     modelPicker: null,
     inputValue: "",
+    chatDraft: "",
     inputHistory: initialHistory,
     historyIndex: -1,
     historyDraft: "",

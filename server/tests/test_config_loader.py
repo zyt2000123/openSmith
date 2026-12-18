@@ -322,7 +322,10 @@ def test_build_engine_runtime_selects_interactive_gate_and_background_clients(mo
     monkeypatch.setattr(engine_runtime, "SkillRegistry", FakeSkillRegistry)
     monkeypatch.setattr(engine_runtime, "ToolGuard", lambda _path: object())
 
-    runtime, services = engine_runtime.build_engine_runtime("smith-id", "Smith")
+    # Keep non-closeable sentinels out of other tests' ASGI shutdown paths.
+    runtime, services = engine_runtime.build_engine_runtime(
+        "smith-id", "Smith", llm_client_manager=engine_runtime.LLMClientManager()
+    )
 
     assert runtime.agent_id == "smith-id"
     assert runtime.metadata == {

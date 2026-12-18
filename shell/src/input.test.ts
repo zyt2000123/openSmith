@@ -66,6 +66,21 @@ function inputOptions(bridge: NodeBridge, store: ReturnType<typeof createAppStor
   };
 }
 
+test("Ctrl+R reconnects only offline without consuming the current draft", (t) => {
+  const store = createAppStore();
+  store.getState().set({ mode: "chat", inputValue: "unsent message" });
+  const bridge = new NodeBridge(store);
+  const boot = t.mock.method(bridge, "boot", async () => {});
+  const options = inputOptions(bridge, store);
+  const key = { ctrl: true } as Key;
+  routeInput("r", key, options);
+  assert.equal(boot.mock.callCount(), 1);
+  assert.equal(store.getState().inputValue, "unsent message");
+  store.getState().set({ baseUrl: "http://127.0.0.1:8140" });
+  routeInput("r", key, options);
+  assert.equal(boot.mock.callCount(), 1);
+});
+
 test("slash and skills navigation scrolls through the full lists", () => {
   const store = createAppStore();
   const options = inputOptions({} as NodeBridge, store);

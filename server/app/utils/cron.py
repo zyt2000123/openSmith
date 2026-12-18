@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from ..schemas.auto_task import MIN_INTERVAL_SECONDS
+
 
 _WEEKDAY_NAMES = {"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6}
 _MONTH_NAMES = {
@@ -165,3 +167,15 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
     if seconds <= 0:
         raise ValueError("Interval must be positive")
     return after + timedelta(seconds=seconds)
+
+
+def next_task_time(trigger_type: str, trigger_config: str, *, after: datetime | None = None) -> str | None:
+    """Use the same schedule for task writes, completion and lease recovery."""
+    if trigger_type == "cron":
+        return next_cron_time(trigger_config, after=after).isoformat()
+    if trigger_type == "interval":
+        seconds = int(trigger_config)
+        if seconds < MIN_INTERVAL_SECONDS:
+            raise ValueError(f"interval must be at least {MIN_INTERVAL_SECONDS}s")
+        return next_interval_time(seconds, after=after).isoformat()
+    return None

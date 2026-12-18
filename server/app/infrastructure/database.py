@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import lru_cache
 
 import aiosqlite
 
-from common.database import get_db
+from common.database import dedicated_connection, get_db
 
 from .schema import ensure_schema
 
@@ -48,3 +50,17 @@ def message_write_slot() -> asyncio.Lock:
     wins the next local slot without polling or delaying an idle backfill.
     """
     return _write_slot(asyncio.get_running_loop())
+
+
+@asynccontextmanager
+async def task_transaction() -> AsyncIterator[aiosqlite.Connection]:
+    """Short private write transaction; never commit/rollback another request."""
+    await get_app_db()  # Ensure the directory and schema exist before opening.
+    async with dedicated_connection(initialized=True) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise

@@ -1013,21 +1013,39 @@ export function memoryMaintenanceLabel(maintenance): string | null
 
 ## 10. 后端进程生命周期
 
-`dev-server.ts`的完整决策流见 [02 · 快速上手](../guide/02-快速上手.md) §6.1。这里补三个实现要点。
+普通 `smith` 的 `dev-server.ts` 决策流见 [02 · 快速上手](../guide/02-快速上手.md) §6.1。以下回收规则只针对 Shell 自己创建的子进程。
 
-### 10.1 31 条 API 契约
+`bin/smith.js` 将 `smith daemon` 分流到 `shell/src/daemon.ts`。只有无子命令时才进入 Ink。`status`、`logs`、`stop` 直接用隔离的 Python 解释器执行本地控制模块，不从工作项目加载代码。
+
+通过 `smith daemon` 进入的终端在 `/reconnect` 时重新读取受管实例标识，允许合法重启后标识变化。普通 `smith` 继续使用通用兼容性检查。主会话或旁路会话正在执行时，先结束或取消该轮，再重连。
+
+`NodeBridge` 在重连前调用 `suspendApiRequests()`，取消旧连接的请求并清空地址和 Agent。验证通过后重新加载状态，若验证或加载失败，继续阻止聊天、审批、旁路会话和后台刷新请求。界面仍接收本地输入并保留草稿和历史。断线时可按 Ctrl+R 或执行 `/reconnect`，成功后不会自动发送草稿。首次设置提示与调度异常分开显示。回归检查以实际请求次数为准，见[第二轮审查](../analysis/2026-12-18-smith-daemon-regression.md)。
+
+手动新建实例时，控制器先通过标准输出传递启动标识，Shell 只在 `starting` 状态、实例标识和 OpenAPI 契约全部符合时才向标准输入写入确认。控制器与工作进程通过私有 socket 对完成交接，共用同一单调时钟截止时间。启动探测最多 30 秒，终端确认最多 10 秒，初始化使用总计 40 秒内的剩余时间。控制器收到确认、工作进程准备初始化和回执时都会核对期限，过期不再允许进入就绪状态。复用已有实例时不发送启动确认。
+
+`enable`、`disable` 调用同一控制器管理当前用户的登录服务。启用时将 Node 可执行文件和 `dist/daemon-check.js` 的绝对路径交给控制器。系统直接监管前台 Python 工作进程，每次拉起时由短时 Node 进程调用 `verifyDaemon(nonce, true)`。只有退出码为 0 且回执与本次 nonce 完全匹配才初始化运行数据，校验进程不进入 Ink。普通启动和注册后的启动共用同一份 OpenAPI 契约。
+
+`server/app/daemon.py` 手动启动时先绑定回环端口再传递监听 socket。写命令限时互斥，日志不等生命周期锁，状态查询遇到写操作直接报告进行中。工作进程锁住 `daemon/owner` 和控制目录外的 `.daemon.lease`。后者不存储 PID；即使整个 `daemon/` 被移走，也能识别仍存活但已失去控制记录的实例。`stop` 通过私有 FIFO 发送包含实例标识和有效期的请求，不根据磁盘上的 PID 发信号。`server/app/infrastructure/daemon_log.py` 在工作进程内按字节轮转标准输出和错误输出，不增加常驻进程。写失败时继续读取输出以免阻塞后端，至少间隔一秒才尝试重新写入，并在恢复后标记日志缺口。
+
+### 10.1 36 条 API 契约
 
 ```typescript
 export const REQUIRED_API_OPERATIONS = [
   { method: "GET",  path: "/api/config/llm" },
   { method: "POST", path: "/api/agent/sessions/{session_id}/messages/stream" },
-  // ... 共 31 条
+  // ... 共 36 条
 ] as const;
 
 export function findMissingApiOperations(paths: Record<string, unknown>): string[]
 ```
 
-启动时拿 `/openapi.json` 逐条比对。**把运行时的怪异故障提前成启动期的明确报错。**
+启动时以 HTTP 方法和路径逐条比对 `/openapi.json`。下列五个 POST 已纳入必需操作，缺少任何一项都会拒绝复用。此检查不校验请求和响应字段。
+
+- `/api/agent/doctor/probe`
+- `/api/agent/sessions/{session_id}/steer`
+- `/api/agent/sessions/{session_id}/side`
+- `/api/agent/sessions/side`
+- `/api/agent/sessions/{side_id}/promote`
 
 ### 10.2 `stale` 缺失等同于 `stale=true`
 
@@ -1041,7 +1059,7 @@ if (typeof payload.stale !== "boolean") return "it is too old to report whether 
 
 ### 10.2.1 四条防孤儿进程的措施
 
-后端是 Shell 起的子进程，退出时必须收干净。留下一个孤儿 uvicorn 的后果很具体：**它占着端口和 auth token**，下次启动会失败或连到一个错误的实例。`dev-server.ts` 有四处针对这件事。
+普通模式下由 Shell 创建的临时后端是它的子进程，退出时必须收干净。留下一个孤儿 uvicorn 的后果很具体：**它占着端口和 auth token**，下次启动会失败或连到一个错误的实例。`dev-server.ts` 有四处针对这件事。
 
 **① 崩溃路径直接 SIGKILL。**
 
@@ -1106,13 +1124,13 @@ if (typeof payload.stale !== "boolean") return "it is too old to report whether 
 // [next attempt must] signal it instead of leaving a port-holding orphan unreachable.
 ```
 
-三个超时常量：
+普通启动的探测参数如下。
 
 | 常量 | 值 |
 |---|---|
 | `SERVER_PROBE_TIMEOUT_MS` | 3000 |
-| 端口扫描范围 | `preferredPort` 起 21 个 |
-| 复用失败时的起点 | `preferredPort + 1` |
+| `SERVER_STARTUP_TIMEOUT_MS` | 30000 |
+| 默认监听地址 | `127.0.0.1:8140`，冲突时停止启动并提示处理占用方 |
 
 ---
 
@@ -1195,10 +1213,11 @@ flowchart LR
 
 ### 13.0 测试锁住了什么
 
-`shell/src/*.test.ts(x)` 共 42 个测试文件、339 个用例。
+`shell/src/*.test.ts(x)` 共 44 个测试文件、354 个用例。
 
 | 测试文件 | 覆盖重点 |
 |---|---|
+| `reconnect.test.ts` | 断线、请求取消、主旁会话、重连与草稿保护 |
 | `api.test.ts` | SSE 解码、HTTP 错误、URL 构造 |
 | `input.test.ts` | 键盘处理器责任链 |
 | `transcript-state.test.ts` | 会话记录状态机（含实时工具输出与子 Agent 进度） |
@@ -1208,7 +1227,7 @@ flowchart LR
 | `transcript.test.tsx` | 会话记录渲染 |
 | `store.test.ts` | 状态容器 |
 | `setup.test.ts` / **`sanitize.test.ts`** / `hud.test.ts` | 向导、**注入防护**、HUD 预算展示 |
-| 其余 30 个测试文件 | composer、approval、diff-block、streaming-markdown、doctor、text-layout 等 |
+| 其他测试文件 | composer、approval、diff-block、streaming-markdown、doctor、text-layout 等 |
 
 #### 注入防护：11 个测试逐条对应 §5.9–5.12
 
@@ -1281,8 +1300,8 @@ mkdir -p ~/.agent-smith && printf token > ~/.agent-smith/auth_token && chmod 600
 |---|---|---|
 | 会话记录上限 / 裁剪目标 | 200 / 150 | `store.ts` |
 | 探测超时 | 3000 ms | `dev-server.ts` |
-| 端口扫描范围 | 首选端口起 21 个 | `dev-server.ts` |
-| 必需 API 操作 | 31 条 | `dev-server.ts` |
+| 默认地址 | `127.0.0.1:8140`，不扫描其他端口 | `dev-server.ts` |
+| 必需 API 操作 | 36 条 | `dev-server.ts` |
 | 斜杠命令 | 20 个 | `commands.ts` |
 | 顶层模式 | boot / setup / chat | `store.ts` |
 | 技能状态 | 7 个 | `transcript-state.ts` |

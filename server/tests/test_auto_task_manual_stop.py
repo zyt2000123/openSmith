@@ -11,12 +11,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import aiosqlite
+from common.database import close_db
+from app.infrastructure.database import get_app_db
 import pytest
 import pytest_asyncio
 
-from app.infrastructure import schema as schema_module
-from app.infrastructure.repositories import auto_task_repo as auto_task_repo_module
 from app.infrastructure.repositories.auto_task_repo import AutoTaskRepo
 
 
@@ -24,31 +23,15 @@ PAST = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
 
 
 @pytest_asyncio.fixture
-async def repo(monkeypatch: pytest.MonkeyPatch):
-    """Repo over a private in-memory DB that is closed when the test ends.
-
-    aiosqlite runs every connection on a dedicated non-daemon thread; a leaked
-    connection kept the whole pytest process alive after the summary line, so
-    the suite printed its result and then hung instead of exiting.
-    """
-    db = await aiosqlite.connect(":memory:")
-    db.row_factory = aiosqlite.Row
-    await schema_module.ensure_schema(db)
-
-    async def fake_get_app_db():
-        return db
-
-    # Patch the module globals the repo's methods resolve against, matching
-    # test_auto_task_repo.py.
-    monkeypatch.setitem(
-        auto_task_repo_module.AutoTaskRepo.create.__globals__,
-        "get_app_db",
-        fake_get_app_db,
-    )
+async def repo():
+    """Use the isolated database file shared by the reader and private writers."""
+    db = await get_app_db()
     try:
+        await db.execute("INSERT INTO agent_profiles (id,name,role) VALUES ('smith-id','Smith','smith')")
+        await db.commit()
         yield AutoTaskRepo()
     finally:
-        await db.close()
+        await close_db()
 
 
 async def _due_task(repo: AutoTaskRepo) -> dict:

@@ -77,7 +77,13 @@ class HookManager:
         args: tuple = (),
         initial: Any = None,
         include_failures: bool = False,
+        timeout_seconds: float | None = None,
     ) -> Any:
+        # Per-call budgets must never mutate the shared manager. A background
+        # job and a short interactive hook can be in flight at the same time.
+        timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
+        if timeout <= 0:
+            raise ValueError("hook timeout must be positive")
         handlers = self._get_handlers(hook)
         if not handlers:
             return initial
@@ -85,7 +91,7 @@ class HookManager:
         if hook_type == HookType.FIRST:
             for fn in handlers:
                 try:
-                    result = await _call_with_timeout(fn, self._timeout_seconds, *args)
+                    result = await _call_with_timeout(fn, timeout, *args)
                     if result is not None:
                         return result
                 except Exception:
@@ -95,7 +101,7 @@ class HookManager:
         if hook_type == HookType.SERIES:
             for fn in handlers:
                 try:
-                    await _call_with_timeout(fn, self._timeout_seconds, *args)
+                    await _call_with_timeout(fn, timeout, *args)
                 except Exception:
                     logger.debug("hook %s.SERIES error", hook, exc_info=True)
             return None
@@ -104,7 +110,7 @@ class HookManager:
             result = initial
             for fn in handlers:
                 try:
-                    result = await _call_with_timeout(fn, self._timeout_seconds, result, *args)
+                    result = await _call_with_timeout(fn, timeout, result, *args)
                 except Exception:
                     logger.debug("hook %s.SERIES_LAST error", hook, exc_info=True)
             return result
@@ -113,7 +119,7 @@ class HookManager:
             result = initial
             for fn in handlers:
                 try:
-                    partial = await _call_with_timeout(fn, self._timeout_seconds, *args)
+                    partial = await _call_with_timeout(fn, timeout, *args)
                     if partial is None:
                         continue
                     if result is None:
@@ -141,7 +147,7 @@ class HookManager:
 
         if hook_type == HookType.PARALLEL:
             results = await asyncio.gather(
-                *[_call_with_timeout(fn, self._timeout_seconds, *args) for fn in handlers],
+                *[_call_with_timeout(fn, timeout, *args) for fn in handlers],
                 return_exceptions=True,
             )
             collected: list[Any] = []

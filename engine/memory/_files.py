@@ -7,8 +7,13 @@ import os
 import re
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import copy_context
+from functools import partial
 from pathlib import Path
-from typing import AsyncIterator, BinaryIO, Iterator
+from typing import AsyncIterator, BinaryIO, Callable, Iterator, ParamSpec, TypeVar
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 
 # ---------------------------------------------------------------------------
@@ -22,7 +27,7 @@ def _lock_file_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.lock")
 
 
-def _acquire_lock_handle(target: Path) -> BinaryIO:
+def _acquire_lock_handle(target: Path, *, blocking: bool = True) -> BinaryIO:
     lock_path = _lock_file_path(target)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -45,7 +50,8 @@ def _acquire_lock_handle(target: Path) -> BinaryIO:
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle.fileno(), flags)
     except BaseException:
         handle.close()
         raise
@@ -77,18 +83,45 @@ def interprocess_file_lock(target: Path) -> Iterator[None]:
         _release_lock_handle(handle)
 
 
+async def _run_file_worker(
+    operation: Callable[[], _T], on_cancel: Callable[[_T], None] | None = None,
+) -> _T:
+    # A running write cannot be stopped by cancelling its waiter. Keep an
+    # executor future (not another task that loop shutdown can cancel) and
+    # use asyncio.wait so repeated cancellation never reaches that future.
+    worker = asyncio.get_running_loop().run_in_executor(None, copy_context().run, operation)
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.wait({worker})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        error = worker.exception()
+        if error is None and on_cancel is not None:
+            on_cancel(worker.result())
+        raise cancelled from error
+    return worker.result()
+
+
+async def run_memory_write(operation: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Keep surrounding memory locks until a synchronous write has finished."""
+    return await _run_file_worker(partial(operation, *args, **kwargs))
+
+
 @asynccontextmanager
 async def async_interprocess_file_lock(target: Path) -> AsyncIterator[None]:
     """Acquire ``interprocess_file_lock`` without blocking the event loop."""
-    acquisition = asyncio.create_task(
-        asyncio.to_thread(_acquire_lock_handle, target)
-    )
-    try:
-        handle = await asyncio.shield(acquisition)
-    except asyncio.CancelledError:
-        handle = await acquisition
-        _release_lock_handle(handle)
-        raise
+    # A pending POSIX flock can otherwise hold shutdown hostage to a separate
+    # migration or snapshot process. Join only the current nonblocking attempt.
+    # If it raced cancellation, close the acquired descriptor before unwinding.
+    acquire = partial(_acquire_lock_handle, target, blocking=False)
+    while True:
+        try:
+            handle = await _run_file_worker(acquire, _release_lock_handle)
+            break
+        except BlockingIOError:
+            await asyncio.sleep(0.05)
     try:
         yield
     finally:
