@@ -306,7 +306,7 @@ openSmith/
 │   ├── sandbox/                #   OS isolation (macOS Seatbelt, Linux bwrap), live streaming, preflight, doctor
 │   ├── skill/                  #   Skill discovery, loading, and execution
 │   ├── tool/                   #   Tool registry (eager core + lazy schemas), ledger, FileSnapshot rewind, truncation
-│   ├── tests/                  #   1,514 engine tests + eval/ (26-case deterministic replay eval suite)
+│   ├── tests/                  #   1,533 engine tests + eval/ (26-case deterministic replay eval suite)
 │   └── pyproject.toml
 │
 ├── server/                     # Platform layer — FastAPI (51 HTTP/SSE endpoints, 15 services)
@@ -318,7 +318,7 @@ openSmith/
 │   │   ├── utils/              #     5-field cron parser
 │   │   └── main.py             #     ASGI entry point
 │   ├── docs/
-│   ├── tests/                  #   494 server tests
+│   ├── tests/                  #   517 server tests
 │   └── pyproject.toml
 │
 ├── shell/                      # Terminal UI — Ink / React (24 slash commands)
@@ -370,9 +370,9 @@ disagree, the code wins.
 ## Development
 
 ```bash
-cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,514)
+cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,533)
 cd engine && uv run python -m tests.eval.run_eval --mode replay          # Replay eval scorecard (26 cases)
-cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (494)
+cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (517)
 cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (354)
 python3 docs/check-links.py                                              # Documentation link check
 ```

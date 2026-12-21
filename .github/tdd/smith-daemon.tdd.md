@@ -213,3 +213,57 @@ unresponsive worker is not force-killed; a timeout does not mean it stopped.
   `npm run check` (existing warnings), `npm run build` and `npm test` with a
   temporary HOME passed, 346 tests. No real provider calls or system clock
   changes were required.
+
+## Hardening pass 9: one Dream per completed trigger
+
+- An idle pass holds the project maintenance lock during compilation. A new
+  turn reaches the Dream threshold and queues a second worker. When the idle
+  pass finishes Dream successfully, that worker must recheck pending work.
+- RED: `test_queued_dream_rechecks_pending_after_idle_compile[completed]`
+  observed two calls instead of one. GREEN: both cases passed, including the
+  retry after an incomplete first attempt. The test uses real locks, markers
+  and turn counters with controlled compilation and Dream implementations.
+- From `engine`, `uv run --offline --project ../server --no-sync --with pytest --with pytest-asyncio python -m pytest -q --tb=short -rs`
+  passed 1,515 tests; one Linux bubblewrap test skipped on macOS. Offline
+  replay passed 26/26. The server scheduler, runtime ownership, continuity
+  and daemon scheduling suites passed 73 tests. No login settings changed.
+
+## Hardening pass 10: clock rollback and invalid retry markers
+
+- RED: 5 of 8 new engine cases failed. Both compile and Dream stayed deferred
+  after a simulated one-day rollback, as did compile with a future timestamp,
+  positive infinity or an overflowing exponent.
+- GREEN: only ages in `[0, 600)` seconds defer work. A fresh failure re-arms
+  the cooldown. A scheduler case verified that an unaffected project stays
+  deferred and its warning remains until recovery. The tests used a local
+  clock double and temporary files, without changing the host clock.
+- Full offline pytest runs using the server project environment: engine 1,523
+  passed, one Linux bubblewrap skip; server 490 passed, five opt-in provider
+  skips. Offline replay passed 26/26. The shell was unchanged.
+
+## Hardening pass 11: isolate project scan faults
+
+- RED: a directory or marker inspection error prevented a healthy peer from
+  running, an invalid index cleared prior failures, and numeric reads of two
+  FIFOs exceeded the five-second test deadline. Linked markers were accepted.
+- GREEN: five engine cases cover pending, counter and retry metadata. Eight
+  scheduler cases cover discovery, initial and final scans, absent or invalid
+  indexes, and multiple project errors counted once. All 29 scheduler tests
+  passed. Only temporary profiles and isolated child processes were used.
+- Offline full suites: engine 1,528 passed, one Linux bubblewrap skip; server
+  498 passed, five opt-in provider skips. Replay passed 26/26. The shell was
+  unchanged.
+
+## Hardening pass 12: queued memory directory identity
+
+- RED: stale paths reached the maintenance hook after discovery. Replacing a
+  directory during an eligibility check could also return a false clean scan.
+  Four lock-wait cases did not reject changed directories or metadata.
+- GREEN: 14 new scheduler cases exercise moves, replacement, links, completion,
+  cooldown, eligibility changes, handoff and bounded cleanup. A two-slot window
+  processed five projects in order and released its handles on cancellation.
+  Four engine cases use a contended POSIX file lock in a temporary directory.
+- Full offline suites: engine 1,532 passed, one Linux bubblewrap skip; server
+  512 passed, five opt-in provider skips. Scheduler 43 passed; replay 26/26.
+  These cases cover queuing and lock acquisition, not changes during an
+  already-running write. The shell was unchanged.

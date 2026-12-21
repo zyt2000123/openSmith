@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from time import monotonic
 
 from common import config as common_config
 from engine.execution import run_memory_idle_tick
 from engine.memory.maintenance import MemoryMaintenanceService
-from engine.memory.projects import project_memory_dirs
+from engine.memory.projects import (
+    expect_memory_directory,
+    memory_directory_id,
+    pin_memory_directory,
+    project_memory_dirs,
+)
 
 from .auto_task_service import AutoTaskService
 from .engine_runtime import build_memory_maintenance_services
@@ -27,6 +35,7 @@ _RETRY_LIMIT = 3
 # A single project can legitimately spend 15 minutes each on compilation
 # and Dream. Allow another five minutes for lock waits and cleanup.
 _MEMORY_LIMIT = 35 * 60
+_PIN_LIMIT = 32
 
 
 @dataclass(slots=True)
@@ -55,47 +64,103 @@ def _build_service() -> AutoTaskService:
     return AutoTaskService(AutoTaskRepo(), AgentProfileRepo(), SessionRepo())
 
 
-async def run_memory_maintenance_tick(progress: SchedulerProgress | None = None) -> bool | None:
-    """False on failure, None while work remains deferred, True on full recovery."""
-    def pending_projects():
-        due = []
-        deferred = False
-        for path in project_memory_dirs(common_config.PATHS.agent_dir):
-            state = MemoryMaintenanceService.idle_tick_state(path)
-            if state in ("ready", "mixed"):
-                due.append(path)
-            if state in ("deferred", "mixed"):
-                deferred = True
-        return due, deferred
+@dataclass(frozen=True, slots=True)
+class _PendingStore:
+    path: Path
+    identity: tuple[int, int]
 
-    due, deferred = await asyncio.to_thread(pending_projects)
-    if not due:
-        return None if deferred else True
-    services = build_memory_maintenance_services()
-    completed = True
-    try:
-        for memory_dir in due:
-            if progress is not None:
-                progress.memory_since = monotonic()
+    def inspect(self) -> str:
+        # A swap during a marker read can also produce a false idle result.
+        with expect_memory_directory(self.path, self.identity):
+            state = MemoryMaintenanceService.idle_tick_state(self.path)
+            memory_directory_id(self.path)
+            return state
+
+
+@dataclass(slots=True)
+class _MaintenanceScan:
+    failed: bool = False
+    pending: bool = False
+
+    def report(self, key: str, error: Exception) -> None:
+        self.failed = True
+        log.warning("Memory scan skipped project %s (%s)", key, type(error).__name__)
+
+    def paths(self) -> Iterator[Path]:
+        return iter(project_memory_dirs(common_config.PATHS.agent_dir, on_error=self.report))
+
+    def collect(self, paths: Iterator[Path], pins: ExitStack | None = None) -> list[_PendingStore]:
+        """Retain pins only for queued work. A final status scan queues nothing."""
+        due = []
+        for path in paths:
             try:
-                if not await run_memory_idle_tick(memory_dir, services):
-                    completed = False
-            except Exception:
-                completed = False
-                log.exception("Project memory maintenance failed for %s", memory_dir.parent.name)
-    finally:
-        # Closing is a new progress boundary. Don't attribute a slow project's
-        # time to its cleanup, but keep monitoring until close actually finishes.
+                with ExitStack() as candidate:
+                    identity, _ = candidate.enter_context(pin_memory_directory(path))
+                    store = _PendingStore(path, identity)
+                    state = store.inspect()
+                    if state != "idle":
+                        self.pending = True
+                    if pins is not None and state in ("ready", "mixed"):
+                        pins.enter_context(candidate.pop_all())
+                        due.append(store)
+                        if len(due) == _PIN_LIMIT:
+                            break
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.report(path.parent.name, exc)
+        return due
+
+    def outcome(self) -> bool | None:
+        if self.failed:
+            return False
+        return None if self.pending else True
+
+
+async def _run_window(due: list[_PendingStore], services, progress: SchedulerProgress | None) -> bool:
+    completed = True
+    for store in due:
         if progress is not None:
             progress.memory_since = monotonic()
-        await finish_cleanup(services.close())
-    if not completed:
-        return False
+        try:
+            if await asyncio.to_thread(store.inspect) not in ("ready", "mixed"):
+                continue
+            with expect_memory_directory(store.path, store.identity):
+                if not await run_memory_idle_tick(store.path, services):
+                    completed = False
+        except Exception:
+            completed = False
+            log.exception("Project memory maintenance failed for %s", store.path.parent.name)
+    return completed
+
+
+async def run_memory_maintenance_tick(progress: SchedulerProgress | None = None) -> bool | None:
+    """False on failure, None while work remains deferred, True on full recovery."""
+    scan = _MaintenanceScan()
+    paths = scan.paths()
+    services = None
+    try:
+        while True:
+            with ExitStack() as pins:
+                # Join the thread before releasing its handles, even on cancel.
+                due = await finish_cleanup(asyncio.to_thread(scan.collect, paths, pins))
+                if not due:
+                    break
+                if services is None:
+                    services = build_memory_maintenance_services()
+                if not await _run_window(due, services, progress):
+                    scan.failed = True
+    finally:
+        if services is not None:
+            if progress is not None:
+                progress.memory_since = monotonic()
+            await finish_cleanup(services.close())
+    if services is None or scan.failed:
+        return scan.outcome()
     # Another turn can start a retry cooldown after discovery. Successful
     # bounded batches can also leave evidence for the next poll. Only clear
     # prior warnings once the updated markers show no remaining work.
-    remaining, deferred = await asyncio.to_thread(pending_projects)
-    return None if remaining or deferred else True
+    final = _MaintenanceScan()
+    await asyncio.to_thread(final.collect, final.paths())
+    return final.outcome()
 
 
 async def run_scheduler_tick(*, include_memory: bool = True) -> int:

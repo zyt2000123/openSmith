@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import AsyncIterator, ClassVar, Literal
 
 from engine.llm.port import LLMPort
-from engine.memory._files import async_interprocess_file_lock, atomic_write_text, run_memory_write
+from engine.memory._files import (
+    async_interprocess_file_lock,
+    atomic_write_text,
+    maintenance_marker_exists,
+    read_maintenance_number,
+    run_memory_write,
+)
+from engine.memory.projects import expect_memory_directory, memory_directory_id, pin_memory_directory
 
 logger = logging.getLogger(__name__)
 # Compilation and Dream have separate deadlines. Give the outer idle/daily
@@ -155,16 +162,24 @@ class MemoryMaintenanceService:
         """Report the result of eligible work, leaving cooling operations pending."""
         from engine.memory.store import _in_retry_cooldown
 
-        async with self._operation_lock(memory_dir):
-            compiled = True
-            dreamed = True
-            if self._is_pending("compile", memory_dir) and not _in_retry_cooldown(memory_dir, "compile"):
-                compiled = await self._compile_batch(memory_dir)
-            if self._is_pending("dream", memory_dir) and not _in_retry_cooldown(memory_dir, "dream"):
-                dreamed = await self._run_dream_unlocked(memory_dir)
-                if dreamed:
-                    self._mark_completed("dream", memory_dir)
-            return compiled and dreamed
+        with pin_memory_directory(memory_dir) as (identity, fd), expect_memory_directory(memory_dir, identity):
+            async with self._operation_lock(memory_dir, directory_fd=fd):
+                completed = True
+                for kind in MAINTENANCE_KINDS:
+                    memory_directory_id(memory_dir)
+                    pending = self._is_pending(kind, memory_dir, strict=True)
+                    due = pending and not _in_retry_cooldown(memory_dir, kind, strict=True)
+                    memory_directory_id(memory_dir)
+                    if not due:
+                        continue
+                    if kind == "compile":
+                        completed = await self._compile_batch(memory_dir)
+                    elif await self._run_dream_unlocked(memory_dir):
+                        memory_directory_id(memory_dir)
+                        self._mark_completed("dream", memory_dir)
+                    else:
+                        completed = False
+                return completed
 
     async def _compile_batch(self, memory_dir: Path) -> bool:
         """Finish one bounded batch without acknowledging a concurrent append."""
@@ -267,6 +282,9 @@ class MemoryMaintenanceService:
 
     async def _run_background_dream(self, memory_dir: Path) -> None:
         async with self._operation_lock(memory_dir):
+            # An idle pass may have handled this turn while we waited for the lock.
+            if not self._is_pending("dream", memory_dir):
+                return
             if await self._run_dream_unlocked(memory_dir):
                 self._mark_completed("dream", memory_dir)
 
@@ -364,9 +382,11 @@ class MemoryMaintenanceService:
 
     @classmethod
     @asynccontextmanager
-    async def _operation_lock(cls, memory_dir: Path) -> AsyncIterator[None]:
+    async def _operation_lock(
+        cls, memory_dir: Path, *, directory_fd: int | None = None,
+    ) -> AsyncIterator[None]:
         async with cls._lock_for(memory_dir):
-            async with async_interprocess_file_lock(memory_dir / ".maintenance"):
+            async with async_interprocess_file_lock(memory_dir / ".maintenance", directory_fd=directory_fd):
                 yield
 
     @classmethod
@@ -424,8 +444,8 @@ class MemoryMaintenanceService:
                 return "deferred"
         ready = deferred = False
         for kind in MAINTENANCE_KINDS:
-            if cls._is_pending(kind, memory_dir):
-                if _in_retry_cooldown(memory_dir, kind):
+            if cls._is_pending(kind, memory_dir, strict=True):
+                if _in_retry_cooldown(memory_dir, kind, strict=True):
                     deferred = True
                 else:
                     ready = True
@@ -474,10 +494,10 @@ class MemoryMaintenanceService:
         return status
 
     @classmethod
-    def _is_pending(cls, kind: str, memory_dir: Path) -> bool:
-        if cls._pending_path(kind, memory_dir).is_file():
-            return True
+    def _is_pending(cls, kind: str, memory_dir: Path, *, strict: bool = False) -> bool:
         try:
+            if maintenance_marker_exists(cls._pending_path(kind, memory_dir)):
+                return True
             if kind == "compile":
                 from engine.memory.store import _COMPILE_INTERVAL
 
@@ -488,10 +508,14 @@ class MemoryMaintenanceService:
                 threshold = DREAM_INTERVAL
             else:
                 raise ValueError(f"unknown memory maintenance kind: {kind}")
-            counter = int((memory_dir / f".{kind}_counter").read_text(encoding="utf-8"))
+            counter = int(read_maintenance_number(memory_dir / f".{kind}_counter"))
         except FileNotFoundError:
             return False
-        except (OSError, ValueError):
+        except OSError:
+            if strict:
+                raise
+            return True
+        except ValueError:
             # A malformed counter should be retried and repaired, never suppress
             # maintenance indefinitely.
             return True

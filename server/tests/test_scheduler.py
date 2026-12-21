@@ -201,13 +201,15 @@ async def test_repeated_poll_failures_recover_on_a_successful_empty_poll(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_memory_progress_is_per_project_and_does_not_hide_stalled_polling(monkeypatch):
+async def test_memory_progress_is_per_project_and_does_not_hide_stalled_polling(monkeypatch, tmp_path):
     import asyncio
     from unittest.mock import AsyncMock, Mock
     from app import main
 
     now = 0.0
-    projects = [Path("private-a"), Path("private-b")]
+    projects = [tmp_path / "private-a", tmp_path / "private-b"]
+    for project in projects:
+        project.mkdir()
     entered = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
     polled, closed = asyncio.Event(), asyncio.Event()
@@ -235,7 +237,7 @@ async def test_memory_progress_is_per_project_and_does_not_hide_stalled_polling(
     monkeypatch.setattr(scheduler_module, "monotonic", lambda: now, raising=False)
     monkeypatch.setattr(scheduler_module, "TICK_INTERVAL", 0.01)
     monkeypatch.setattr(scheduler_module, "_build_service", lambda: Mock(tick=poll))
-    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _: projects)
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: projects)
     monkeypatch.setattr(scheduler_module.MemoryMaintenanceService, "idle_tick_state", lambda _: "ready")
     monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=close))
     monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", maintain)
@@ -257,7 +259,7 @@ async def test_memory_progress_is_per_project_and_does_not_hide_stalled_polling(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("already_closing", [False, True], ids=["during-work", "during-close"])
-async def test_shutdown_joins_memory_cleanup(monkeypatch, already_closing):
+async def test_shutdown_joins_memory_cleanup(monkeypatch, already_closing, tmp_path):
     """Stopping the scheduler must not interrupt a close already in flight."""
     import asyncio
     from unittest.mock import AsyncMock, Mock
@@ -286,7 +288,7 @@ async def test_shutdown_joins_memory_cleanup(monkeypatch, already_closing):
             await shutdown.wait()
 
     monkeypatch.setattr(scheduler_module, "_build_service", lambda: Mock(tick=AsyncMock(return_value=0)))
-    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _: [Path("synthetic")])
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: [tmp_path])
     monkeypatch.setattr(scheduler_module.MemoryMaintenanceService, "idle_tick_state", lambda _: "ready")
     monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=close_memory))
     monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", maintain)
@@ -384,6 +386,311 @@ def _complete_compilation(path, _services):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["moved", "replaced", "link", "evidence", "marker", "done", "cooldown"])
+async def test_recheck_project_before_dispatch(monkeypatch, tmp_path, change):
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+    from engine.memory import store
+
+    service = scheduler_module.MemoryMaintenanceService
+    root = config.PATHS.agent_dir / "projects"
+    first, queued, last = (root / (key * 64) / "memory" for key in "abc")
+    for path in (first, queued, last):
+        service.request_compilation(path)
+    original = tmp_path / "original"
+    peer = tmp_path / "peer"
+    service.request_compilation(peer)
+    visited = []
+
+    async def maintain(path, services):
+        visited.append(path)
+        if path == first:
+            if change in ("moved", "replaced", "link"):
+                queued.rename(original)
+                if change == "replaced":
+                    service.request_compilation(queued)
+                if change == "link":
+                    queued.symlink_to(peer, target_is_directory=True)
+            elif change == "evidence":
+                (queued / "recent.jsonl").symlink_to(peer / "recent.jsonl")
+            elif change == "marker":
+                (queued / ".compile_retry_attempt").symlink_to(peer / "retry")
+            elif change == "done":
+                service._mark_completed("compile", queued)
+            else:
+                store._record_retry_attempt(queued, "compile")
+        if path != queued:
+            _complete_compilation(path, services)
+        return True
+
+    close = AsyncMock()
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=close))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", maintain)
+    result = await scheduler_module.run_memory_maintenance_tick()
+    assert visited == [first, last]
+    close.assert_awaited_once()
+    assert result is {"done": True, "cooldown": None}.get(change, False)
+    assert service.needs_idle_tick(peer)
+    if change == "moved":
+        assert not queued.exists()
+    if change == "replaced":
+        assert service.needs_idle_tick(queued)
+        await scheduler_module.run_memory_maintenance_tick()
+        assert visited == [first, last, queued]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swap_at", ["scan", "dispatch"])
+@pytest.mark.parametrize("due", [True, False])
+async def test_store_swap_during_eligibility_is_not_dispatched(monkeypatch, tmp_path, swap_at, due):
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+
+    service = scheduler_module.MemoryMaintenanceService
+    root = config.PATHS.agent_dir / "projects"
+    queued, peer = (root / (key * 64) / "memory" for key in "ab")
+    for path in (queued, peer):
+        service.request_compilation(path)
+    inspect = service.idle_tick_state
+    inspections = 0
+
+    def swap(path):
+        nonlocal inspections
+        if path == queued:
+            inspections += 1
+            if inspections == (1 if swap_at == "scan" else 2):
+                queued.rename(tmp_path / "moved")
+                queued.mkdir()
+                if due:
+                    service.request_compilation(queued)
+        return inspect(path)
+
+    tick = AsyncMock(side_effect=_complete_compilation)
+    monkeypatch.setattr(service, "idle_tick_state", swap)
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock()))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", tick)
+    result = await scheduler_module.run_memory_maintenance_tick()
+    assert result is False
+    assert [call.args[0] for call in tick.await_args_list] == [peer]
+    assert service.needs_idle_tick(queued) is due
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["next-window", "cancel"])
+async def test_queue_pins_are_bounded_and_released(monkeypatch, cancel):
+    import asyncio
+    import os
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+    from engine.memory.projects import pin_memory_directory
+
+    root = config.PATHS.agent_dir / "projects"
+    paths = [root / f"{i:064x}" / "memory" for i in range(5)]
+    for path in paths:
+        scheduler_module.MemoryMaintenanceService.request_compilation(path)
+    pinned, visits = {}, []
+    high_water = 0
+
+    @contextmanager
+    def tracked(path):
+        nonlocal high_water
+        with pin_memory_directory(path) as pair:
+            pinned[path] = pair[1]
+            high_water = max(high_water, len(pinned))
+            try:
+                yield pair
+            finally:
+                del pinned[path]
+
+    async def maintain(path, services):
+        visits.append(path)
+        if path == paths[0]:
+            assert paths[1] in pinned
+            assert os.path.samestat(os.fstat(pinned[paths[1]]), paths[1].stat())
+        if cancel:
+            raise asyncio.CancelledError
+        return _complete_compilation(path, services)
+
+    close = AsyncMock()
+    monkeypatch.setattr(scheduler_module, "_PIN_LIMIT", 2, raising=False)
+    monkeypatch.setattr(scheduler_module, "pin_memory_directory", tracked, raising=False)
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=close))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", maintain)
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await scheduler_module.run_memory_maintenance_tick()
+    else:
+        assert await scheduler_module.run_memory_maintenance_tick() is True
+    assert visits == (paths[:1] if cancel else paths)
+    assert high_water == 2 and not pinned
+    close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_replaced_store_during_hook_handoff_does_not_receive_a_lock(monkeypatch, tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+
+    path = config.PATHS.agent_dir / "projects" / ("a" * 64) / "memory"
+    service = scheduler_module.MemoryMaintenanceService(Mock())
+    service.request_compilation(path)
+    compile_batch = AsyncMock(return_value=True)
+    monkeypatch.setattr(type(service), "_compile_batch", compile_batch)
+
+    async def dispatch(memory, services):
+        memory.rename(tmp_path / "before-handoff")
+        service.request_compilation(memory)
+        return await asyncio.create_task(service.run_idle_maintenance(memory))
+
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock()))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", dispatch)
+    assert await scheduler_module.run_memory_maintenance_tick() is False
+    compile_batch.assert_not_awaited()
+    assert not (path / ".maintenance.lock").exists()
+    assert service.needs_idle_tick(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["discovery", "initial", "recheck"])
+async def test_scan_fault_is_local_and_cannot_clear_retry_warning(monkeypatch, failure):
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+    from engine.memory import projects
+
+    service = scheduler_module.MemoryMaintenanceService
+    root = config.PATHS.agent_dir / "projects"
+    bad, healthy = (root / (key * 64) / "memory" for key in ("a", "b"))
+    for path in (bad, healthy):
+        service.request_compilation(path)
+    tick = AsyncMock(side_effect=_complete_compilation)
+    close = AsyncMock()
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=close))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", tick)
+    progress = scheduler_module.SchedulerProgress(memory_failures=2)
+    locate, inspect = projects._safe_project_path, service.idle_tick_state
+
+    def locate_project(profile, key):
+        if key == bad.parent.name and failure == "discovery":
+            raise PermissionError("unreadable project directory")
+        return locate(profile, key)
+
+    def inspect_project(path):
+        if path == bad and (failure == "initial" or (failure == "recheck" and close.await_count)):
+            raise PermissionError("unreadable maintenance marker")
+        return inspect(path)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(projects, "_safe_project_path", locate_project)
+        faults.setattr(service, "idle_tick_state", inspect_project)
+        await scheduler_module._maintain(progress)
+    assert not service.needs_idle_tick(healthy), "one inaccessible project starved a healthy peer"
+    assert service.needs_idle_tick(bad) == (failure != "recheck")
+    assert progress.state() == "memory_retrying" and progress.memory_failures == 3
+    close.assert_awaited_once()
+    await scheduler_module._maintain(progress)
+    assert progress.state() == "running"
+    assert sorted(call.args[0] for call in tick.await_args_list) == [bad, healthy]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", ["missing", "file", "redirected"])
+async def test_unusable_project_index_is_not_an_empty_scan(monkeypatch, tmp_path, index):
+    from unittest.mock import Mock
+    from common import config
+
+    projects = config.PATHS.agent_dir / "projects"
+    projects.parent.mkdir(parents=True, exist_ok=True)
+    if index == "file":
+        projects.write_text("not a directory", encoding="utf-8")
+    elif index == "redirected":
+        target = tmp_path / "unrelated"
+        memory = target / ("f" * 64) / "memory"
+        scheduler_module.MemoryMaintenanceService.request_compilation(memory)
+        projects.symlink_to(target, target_is_directory=True)
+
+    build = Mock(side_effect=AssertionError("no local maintenance is due"))
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", build)
+    progress = scheduler_module.SchedulerProgress(memory_failures=2)
+    await scheduler_module._maintain(progress)
+    build.assert_not_called()
+    assert progress.memory_failures == (0 if index == "missing" else 3)
+    if index == "redirected":
+        assert (memory / ".compile_pending").is_file()
+
+
+@pytest.mark.asyncio
+async def test_two_scan_errors_count_once_and_do_not_skip_another_project(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from common import config
+
+    root = config.PATHS.agent_dir / "projects"
+    first, healthy, last = (root / (key * 64) / "memory" for key in "abc")
+    (first / ".dream_counter").mkdir(parents=True)
+    scheduler_module.MemoryMaintenanceService.request_compilation(healthy)
+    last.mkdir(parents=True)
+    (last / ".compile_pending").symlink_to(first / "missing")
+    tick = AsyncMock(side_effect=_complete_compilation)
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock()))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", tick)
+    progress = scheduler_module.SchedulerProgress()
+    await scheduler_module._maintain(progress)
+    assert progress.memory_failures == 1
+    tick.assert_awaited_once()
+    assert tick.await_args.args[0] == healthy
+
+
+@pytest.mark.asyncio
+async def test_only_unreadable_project_does_not_build_services(monkeypatch):
+    from unittest.mock import Mock
+    from common import config
+
+    path = config.PATHS.agent_dir / "projects" / ("a" * 64) / "memory"
+    path.mkdir(parents=True)
+    (path / ".compile_counter").mkdir()
+    build = Mock(side_effect=AssertionError("no readable work to run"))
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", build)
+    progress = scheduler_module.SchedulerProgress(memory_failures=2)
+    await scheduler_module._maintain(progress)
+    build.assert_not_called()
+    assert progress.state() == "memory_retrying"
+    assert (path / ".compile_counter").is_dir()
+
+
+@pytest.mark.asyncio
+async def test_clock_rollback_only_releases_the_project_with_a_future_attempt(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from engine.memory import store
+
+    now = 1_800_000_000.0
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: now))
+    skewed, cooling = tmp_path / "skewed", tmp_path / "cooling"
+    for path in (skewed, cooling):
+        scheduler_module.MemoryMaintenanceService.request_compilation(path)
+    store._record_retry_attempt(skewed, "compile")
+    now -= 3600
+    store._record_retry_attempt(cooling, "compile")
+
+    tick = AsyncMock(side_effect=_complete_compilation)
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: [cooling, skewed])
+    monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock()))
+    monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", tick)
+    progress = scheduler_module.SchedulerProgress(memory_failures=3)
+    await scheduler_module._maintain(progress)
+    tick.assert_awaited_once()
+    assert tick.await_args.args[0] == skewed
+    assert progress.state() == "memory_retrying"
+    assert not (skewed / ".compile_retry_attempt").exists()
+
+    now += store._RETRY_COOLDOWN_SECONDS
+    await scheduler_module._maintain(progress)
+    assert [call.args[0] for call in tick.await_args_list] == [skewed, cooling]
+    assert progress.state() == "running"
+
+
+@pytest.mark.asyncio
 async def test_cooling_memory_does_not_retry_or_inflate_failure_count(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock, Mock
     from engine.memory import store
@@ -394,7 +701,7 @@ async def test_cooling_memory_does_not_retry_or_inflate_failure_count(monkeypatc
     store._record_retry_attempt(memory, "compile")
     tick = AsyncMock(return_value=False)
     build = Mock(return_value=Mock(close=AsyncMock()))
-    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _: [memory])
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: [memory])
     monkeypatch.setattr(scheduler_module, "build_memory_maintenance_services", build)
     monkeypatch.setattr(scheduler_module, "run_memory_idle_tick", tick)
     progress = scheduler_module.SchedulerProgress()
@@ -433,7 +740,7 @@ async def test_partial_success_does_not_mask_cooling_work(monkeypatch, tmp_path,
     store._record_retry_attempt(cooling, "compile")
     service._mark_pending("dream", ready)
     projects = [cooling] if same_project else [cooling, ready]
-    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _: projects)
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: projects)
     monkeypatch.setattr(
         scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock())
     )
@@ -463,7 +770,7 @@ async def test_recheck_unfinished_work_after_successful_batch(monkeypatch, tmp_p
     first, second = tmp_path / "a", tmp_path / "b"
     for path in (first, second):
         service.request_compilation(path)
-    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _: [first, second])
+    monkeypatch.setattr(scheduler_module, "project_memory_dirs", lambda _, **kwargs: [first, second])
     monkeypatch.setattr(
         scheduler_module, "build_memory_maintenance_services", lambda: Mock(close=AsyncMock())
     )

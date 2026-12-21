@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import stat
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import copy_context
@@ -23,15 +24,55 @@ _T = TypeVar("_T")
 MEMORY_LAYER_FILES: tuple[str, ...] = ("durable.md",)
 
 
+def maintenance_marker_exists(path: Path) -> bool:
+    """Distinguish absent markers from unreadable or redirected metadata."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Expected a regular maintenance marker: {path.name}")
+    return True
+
+
+def read_maintenance_number(path: Path) -> str:
+    """Read one counter or epoch timestamp without waiting on a FIFO."""
+    if not maintenance_marker_exists(path):
+        raise FileNotFoundError(path)
+    # The entry can change between lstat and open. Check the opened object
+    # too, and never read an unbounded file for a single scalar.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Invalid maintenance marker: {path.name}")
+        raw = os.read(fd, 65)
+    finally:
+        os.close(fd)
+    if len(raw) > 64:
+        raise ValueError("Oversized maintenance marker")
+    return raw.decode("utf-8").strip()
+
+
 def _lock_file_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.lock")
 
 
-def _acquire_lock_handle(target: Path, *, blocking: bool = True) -> BinaryIO:
+def _acquire_lock_handle(
+    target: Path, *, blocking: bool = True, directory_fd: int | None = None,
+) -> BinaryIO:
     lock_path = _lock_file_path(target)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if directory_fd is None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, flags, 0o600)
+    else:
+        # A queued maintenance pass must never recreate a moved store or
+        # switch to a different directory on a later nonblocking attempt.
+        fd = os.open(lock_path.name, flags, 0o600, dir_fd=directory_fd)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular memory lock file")
         handle = os.fdopen(fd, "a+b")
     except BaseException:
         os.close(fd)
@@ -110,12 +151,14 @@ async def run_memory_write(operation: Callable[_P, _T], /, *args: _P.args, **kwa
 
 
 @asynccontextmanager
-async def async_interprocess_file_lock(target: Path) -> AsyncIterator[None]:
+async def async_interprocess_file_lock(
+    target: Path, *, directory_fd: int | None = None,
+) -> AsyncIterator[None]:
     """Acquire ``interprocess_file_lock`` without blocking the event loop."""
     # A pending POSIX flock can otherwise hold shutdown hostage to a separate
     # migration or snapshot process. Join only the current nonblocking attempt.
     # If it raced cancellation, close the acquired descriptor before unwinding.
-    acquire = partial(_acquire_lock_handle, target, blocking=False)
+    acquire = partial(_acquire_lock_handle, target, blocking=False, directory_fd=directory_fd)
     while True:
         try:
             handle = await _run_file_worker(acquire, _release_lock_handle)

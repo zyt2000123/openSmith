@@ -22,6 +22,7 @@ from ._files import (
     append_private_lines,
     atomic_write_text,
     interprocess_file_lock,
+    read_maintenance_number,
     sanitize_memory_text,
 )
 
@@ -81,7 +82,7 @@ def _increment_counter(counter_file: Path, retry_threshold: int) -> int:
         count = 0
         if counter_file.is_file():
             try:
-                count = int(counter_file.read_text().strip())
+                count = int(read_maintenance_number(counter_file))
             except (ValueError, OSError):
                 count = 0
         count = min(count + 1, retry_threshold)
@@ -120,13 +121,20 @@ def _clear_retry_attempt(memory_dir: Path, kind: str) -> None:
     _retry_marker_path(memory_dir, kind).unlink(missing_ok=True)
 
 
-def _in_retry_cooldown(memory_dir: Path, kind: str) -> bool:
+def _in_retry_cooldown(memory_dir: Path, kind: str, *, strict: bool = False) -> bool:
     marker = _retry_marker_path(memory_dir, kind)
     try:
-        attempted_at = float(marker.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        attempted_at = float(read_maintenance_number(marker))
+    except (FileNotFoundError, ValueError):
         return False
-    return time.time() - attempted_at < _RETRY_COOLDOWN_SECONDS
+    except OSError:
+        if strict:
+            raise
+        return False
+    # A clock rollback can leave the persisted attempt in the future. Such
+    # timestamps and non-finite values must not defer a due retry indefinitely.
+    age = time.time() - attempted_at
+    return 0 <= age < _RETRY_COOLDOWN_SECONDS
 
 
 async def save_conversation_memory(
