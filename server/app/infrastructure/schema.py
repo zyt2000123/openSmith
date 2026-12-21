@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 
 import aiosqlite
 
+from ..utils.cron import next_task_time
+
 # All rows are written with explicit ISO-8601 timestamps by the repositories;
 # these fallbacks use the same format so mixed sources never break TEXT ordering.
 # Rows left by older ``datetime('now')`` defaults are migrated by
@@ -87,7 +89,10 @@ CREATE TABLE IF NOT EXISTS auto_task_runs (
     output TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL DEFAULT ({_ISO_NOW}),
     finished_at TEXT,
-    error TEXT
+    error TEXT,
+    lease_token TEXT,
+    entered INTEGER NOT NULL DEFAULT 1,
+    delivery_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS token_usage_events (
@@ -201,6 +206,46 @@ async def _ensure_auto_task_columns(db: aiosqlite.Connection) -> None:
         if name not in columns:
             await db.execute(f"ALTER TABLE auto_tasks ADD COLUMN {name} {definition}")
 
+    # Old run rows may already have taken action. Only new, explicitly
+    # unentered reservations are safe to replay after a crash.
+    async with db.execute("PRAGMA table_info(auto_task_runs)") as cur:
+        run_columns = {row[1] for row in await cur.fetchall()}
+    for name, definition in (
+        ("lease_token", "TEXT"),
+        ("entered", "INTEGER NOT NULL DEFAULT 1"),
+        ("delivery_session_id", "TEXT REFERENCES sessions(id) ON DELETE SET NULL"),
+    ):
+        if name not in run_columns:
+            await db.execute(f"ALTER TABLE auto_task_runs ADD COLUMN {name} {definition}")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_auto_task_runs_lease "
+        "ON auto_task_runs(auto_task_id, lease_token)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_auto_task_runs_pending "
+        "ON auto_task_runs(finished_at) WHERE delivery_session_id IS NOT NULL"
+    )
+    # One SQLite statement must retire the lease and its unfinished history,
+    # including direct reclaims. Two awaits on the shared connection could
+    # otherwise interleave with a new claim or another caller's commit.
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_auto_task_runs_active "
+        "ON auto_task_runs(auto_task_id) WHERE status='running'"
+    )
+    await db.execute("DROP TRIGGER IF EXISTS retire_interrupted_auto_task_runs")
+    await db.execute(f"""
+        CREATE TRIGGER retire_interrupted_auto_task_runs
+        AFTER UPDATE OF status, lease_token ON auto_tasks
+        WHEN OLD.status='running' AND (NEW.status!='running' OR OLD.lease_token IS NOT NEW.lease_token)
+        BEGIN
+            UPDATE auto_task_runs
+            SET status='failed', finished_at={_ISO_NOW},
+                error=CASE WHEN entered=0 THEN 'interrupted before execution'
+                           ELSE 'interrupted by lease loss' END
+            WHERE auto_task_id=OLD.id AND status='running';
+        END
+    """)
+
 
 async def _ensure_token_usage_columns(db: aiosqlite.Connection) -> None:
     """Add trace-import metadata to databases created before /token existed."""
@@ -214,34 +259,57 @@ async def _ensure_token_usage_columns(db: aiosqlite.Connection) -> None:
     )
 
 
-async def _reset_stuck_auto_tasks(db: aiosqlite.Connection) -> None:
-    """Reset tasks stuck at 'running' from a prior crash.
-
-    Only rows whose lease has expired (or that never got one) are reset.  The
-    shared DB can be opened by several processes (server workers, CLI sessions,
-    dev-reloads); resetting a *live* lease would let a second process reclaim a
-    task that is still executing, so two workers would run the same instruction.
-    """
+async def recover_expired_auto_tasks(
+    db: aiosqlite.Connection, now: datetime, *, active_ids: set[str] | None = None,
+    only_id: str | None = None,
+) -> bool:
+    """Recover abandoned work at startup and on polls after a fast restart."""
+    cutoff = now.isoformat()
     rows = await db.execute_fetchall(
-        "SELECT id FROM auto_tasks WHERE status='running' "
-        "AND (lease_until IS NULL OR lease_until <= ?)",
-        (datetime.now(timezone.utc).isoformat(),),
+        "SELECT id, lease_token, trigger_type, trigger_config, next_run_at "
+        "FROM auto_tasks WHERE status='running' "
+        "AND (lease_until IS NULL OR lease_until <= ?) AND (? IS NULL OR id=?)",
+        (cutoff, only_id, only_id),
     )
-    expired_ids = [str(row["id"]) for row in rows]
-    if not expired_ids:
-        return
-    placeholders = ",".join("?" for _ in expired_ids)
-    await db.execute(
-        "UPDATE auto_tasks SET status='idle', lease_until=NULL, lease_token=NULL "
-        f"WHERE id IN ({placeholders})",
-        expired_ids,
-    )
-    await db.execute(
-        "UPDATE auto_task_runs SET status='failed', error='interrupted by restart', "
-        f"finished_at={_ISO_NOW} WHERE status='running' "
-        f"AND auto_task_id IN ({placeholders})",
-        expired_ids,
-    )
+    for task_id, token, trigger, config, previous in rows:
+        # A sleeping process can wake up with a live coroutine and an expired
+        # wall-clock lease. Do not let a poll beat its next renewal.
+        if active_ids and task_id in active_ids:
+            continue
+        # An expired run may already have produced side effects or even saved
+        # its final output. Skip that slot, preserving future schedule edits.
+        next_run = previous
+        if previous is not None and previous <= cutoff:
+            try:
+                next_run = next_task_time(trigger, config, after=now)
+            except (ValueError, TypeError, OverflowError):
+                next_run = None  # An invalid legacy trigger cannot be scheduled.
+        # Match this lease, not a previous invocation of the same task.
+        # Legacy runs lack tokens, so retain their conservative slot check.
+        # One fenced write also repairs the summary if the worker died after
+        # saving output but before advancing run_count/last_run_at.
+        await db.execute(
+            """
+            WITH executed AS (
+                SELECT finished_at FROM auto_task_runs
+                WHERE auto_task_id=? AND entered=1 AND (
+                    lease_token=? OR (lease_token IS NULL AND (status='running' OR finished_at>=?))
+                )
+                ORDER BY started_at DESC LIMIT 1
+            )
+            UPDATE auto_tasks SET status='idle', lease_until=NULL, lease_token=NULL,
+                next_run_at=CASE WHEN EXISTS (SELECT 1 FROM executed) THEN ? ELSE next_run_at END,
+                run_count=run_count + EXISTS (SELECT 1 FROM executed),
+                last_run_at=CASE WHEN EXISTS (SELECT 1 FROM executed)
+                    THEN COALESCE((SELECT finished_at FROM executed), ?) ELSE last_run_at END,
+                retry_count=CASE WHEN EXISTS (SELECT 1 FROM executed) THEN 0 ELSE retry_count END
+            WHERE id=? AND status='running' AND lease_token IS ?
+              AND (lease_until IS NULL OR lease_until <= ?)
+              AND trigger_type=? AND trigger_config=? AND next_run_at IS ?
+            """,
+            (task_id, token, previous, next_run, cutoff, task_id, token, cutoff, trigger, config, previous),
+        )
+    return bool(rows)
 
 
 async def _normalize_legacy_timestamps(db: aiosqlite.Connection) -> None:
@@ -299,6 +367,11 @@ async def ensure_schema(db: aiosqlite.Connection) -> None:
     await _ensure_unique_profile_index(db)
     await _ensure_auto_task_columns(db)
     await _ensure_token_usage_columns(db)
-    await _reset_stuck_auto_tasks(db)
-    await _normalize_legacy_timestamps(db)
-    await db.commit()
+    try:
+        await _normalize_legacy_timestamps(db)
+        await recover_expired_auto_tasks(db, datetime.now(timezone.utc))
+        await db.commit()
+    except BaseException:
+        # Startup owns this connection exclusively until migration succeeds.
+        await db.rollback()
+        raise

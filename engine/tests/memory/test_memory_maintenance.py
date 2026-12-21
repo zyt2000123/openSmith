@@ -309,6 +309,96 @@ def test_memory_compilation_timeout_does_not_block_lifecycle(tmp_path: Path, mon
     assert result is False
 
 
+@pytest.mark.asyncio
+async def test_idle_hook_uses_maintenance_budget_without_extending_turn_hooks(tmp_path, monkeypatch):
+    memory = tmp_path / "memory"
+    MemoryMaintenanceService.request_compilation(memory)
+    hooks = HookManager(timeout_seconds=0.01)
+    services = RuntimeServices(StaticLLM(), ToolRegistry(), SkillRegistry(), hooks=hooks)
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        return {"results": {}, "errors": {}}
+
+    monkeypatch.setattr("engine.memory.compile.run_compilation", slow)
+    assert await run_memory_idle_tick(memory, services)
+    assert not MemoryMaintenanceService.needs_idle_tick(memory)
+    class OtherHook:
+        async def other(self):
+            await slow()
+
+    hooks.register(OtherHook())
+    assert await hooks.apply("other", HookType.PARALLEL, include_failures=True) == [False]
+
+
+@pytest.mark.asyncio
+async def test_idle_timeout_keeps_marker_and_backs_off(tmp_path, monkeypatch):
+    from engine.memory.store import _in_retry_cooldown
+
+    memory = tmp_path / "memory"
+    MemoryMaintenanceService.request_compilation(memory)
+    services = RuntimeServices(StaticLLM(), ToolRegistry(), SkillRegistry())
+
+    async def stall(*args, **kwargs):
+        await asyncio.Future()
+
+    compile_job = AsyncMock(side_effect=stall)
+    monkeypatch.setattr("engine.memory.compile.run_compilation", compile_job)
+    monkeypatch.setattr(maintenance_module, "_MEMORY_MAINTENANCE_TIMEOUT_SECONDS", 0.01)
+    assert not await asyncio.wait_for(run_memory_idle_tick(memory, services), 2)
+    assert _in_retry_cooldown(memory, "compile")
+    assert MemoryMaintenanceService.idle_tick_state(memory) == "deferred"
+    assert await run_memory_idle_tick(memory, services)
+    compile_job.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view,signal", [("durable", "remember project "), ("context", "I prefer ")])
+@pytest.mark.parametrize("over_budget", [True, False], ids=["two-batches", "concurrent-append"])
+async def test_successful_compile_leaves_unconsumed_evidence_due(
+    tmp_path, monkeypatch, view, signal, over_budget,
+):
+    from types import SimpleNamespace
+    from engine.memory import compile as compiler
+    from engine.memory.store import save_conversation_memory
+
+    project = tmp_path / "agent" / "projects" / ("a" * 64)
+    memory = project / "memory"
+    service = MemoryMaintenanceService(StaticLLM(), defer_maintenance=True)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def generate(policy, target, *args, source, **kwargs):
+        assert target == view
+        calls.append(source)
+        started.set()
+        await release.wait()
+        return SimpleNamespace(document=compiler._empty_view_document(policy, target), rounds=1, notes=[])
+
+    monkeypatch.setattr(compiler, "_generate_view", generate)
+    if over_budget:
+        for name in ("Alpha", "Beta"):
+            await save_conversation_memory(project, signal + name + "x" * 14_000, "ok", False)
+        service.request_compilation(memory)
+        release.set()
+        assert await service.run_idle_maintenance(memory)
+    else:
+        try:
+            assert await service.record_turn(project, signal + "Alpha", "ok", False)
+            await asyncio.wait_for(started.wait(), 5)
+            assert await service.record_turn(project, signal + "Beta", "ok", False)
+        finally:
+            release.set()
+            await service.wait_for_pending_tasks(memory)
+
+    assert compiler._read_offset(memory, view) == 1
+    assert service.idle_tick_state(memory) == "ready"
+    assert await service.run_idle_maintenance(memory)
+    assert compiler._read_offset(memory, view) == 2
+    assert service.idle_tick_state(memory) == "idle"
+    assert len(calls) == 2 and "Alpha" in calls[0] and "Beta" in calls[1]
+
+
 def test_memory_compilation_reports_partial_progress(
     tmp_path: Path,
     monkeypatch,
@@ -338,6 +428,7 @@ def test_memory_compilation_reports_partial_progress(
     # did succeed must keep its output rather than being rolled back.
     assert result is False
     assert (tmp_path / "context.md").is_file()
+    assert (memory_dir / ".compile_retry_attempt").exists()
 
 
 def test_deferred_memory_maintenance_does_not_block_turn_and_can_be_drained(
@@ -576,6 +667,90 @@ _DREAM_DOC = """# Durable Project Memory
 """
 
 
+@pytest.mark.parametrize("name", [".compile_pending", ".dream_counter", ".compile_retry_attempt"])
+def test_idle_scan_rejects_redirected_maintenance_metadata(tmp_path, name):
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    if name.endswith("retry_attempt"):
+        MemoryMaintenanceService.request_compilation(memory)
+    target = tmp_path / "other-project"
+    target.write_text("1", encoding="ascii")
+    (memory / name).symlink_to(target)
+    with pytest.raises(OSError):
+        MemoryMaintenanceService.idle_tick_state(memory)
+    assert target.read_text(encoding="ascii") == "1"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+@pytest.mark.parametrize("name", [".compile_counter", ".dream_retry_attempt"])
+def test_scan_does_not_wait_for_a_marker_writer(tmp_path, name):
+    # Use a disposable interpreter: cancelling to_thread cannot interrupt a
+    # blocking FIFO open, even when the caller has its own asyncio timeout.
+    import subprocess
+    import sys
+
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    if name.endswith("retry_attempt"):
+        MemoryMaintenanceService._mark_pending("dream", memory)
+    os.mkfifo(memory / name, 0o600)
+    code = """
+from pathlib import Path
+import sys
+from engine.memory.maintenance import MemoryMaintenanceService
+try:
+    MemoryMaintenanceService.idle_tick_state(Path(sys.argv[1]))
+except OSError:
+    sys.exit(0)
+sys.exit(1)
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(memory)], timeout=5)
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("kind", ["compile", "dream"])
+def test_retry_clock_rollback_allows_recovery_and_rearms_backoff(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+    from engine.memory import store
+
+    now = 1_800_000_000.0
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: now))
+    memory = tmp_path / "memory"
+    service = MemoryMaintenanceService
+    service._mark_pending(kind, memory)
+    store._record_retry_attempt(memory, kind)
+    assert service.idle_tick_state(memory) == "deferred"
+
+    now -= 86_400
+    assert service.idle_tick_state(memory) == "ready"
+    assert service._is_pending(kind, memory)
+
+    # A failed retry uses the corrected clock and must not run every tick.
+    store._record_retry_attempt(memory, kind)
+    now += store._RETRY_COOLDOWN_SECONDS - 0.25
+    assert service.idle_tick_state(memory) == "deferred"
+    now += 0.25
+    assert service.idle_tick_state(memory) == "ready"
+
+
+@pytest.mark.parametrize("raw", [b"inf", b"1e999", b"nan", b"unreadable", b"\xff", b"999999999999"])
+def test_invalid_retry_marker_does_not_hide_a_due_operation(tmp_path, raw):
+    from engine.memory import store
+
+    memory = tmp_path / "memory"
+    service = MemoryMaintenanceService
+    service.request_compilation(memory)
+    service._mark_pending("dream", memory)
+    store._record_retry_attempt(memory, "dream")
+    marker = memory / ".compile_retry_attempt"
+    marker.write_bytes(raw)
+
+    assert service.idle_tick_state(memory) == "mixed"
+    assert not store._in_retry_cooldown(memory, "compile")
+    assert store._in_retry_cooldown(memory, "dream")
+    assert marker.read_bytes() == raw  # a scheduler scan never rewrites state
+
+
 def test_save_conversation_memory_skips_due_dream_lane_inside_cooldown(
     tmp_path: Path,
 ) -> None:
@@ -598,6 +773,68 @@ def test_save_conversation_memory_skips_due_dream_lane_inside_cooldown(
     maintenance.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting,eligible", [("compile", "dream"), ("dream", "compile")])
+async def test_idle_tick_skips_only_the_cooling_operation(tmp_path, monkeypatch, waiting, eligible):
+    from engine.memory.store import _record_retry_attempt
+
+    memory = tmp_path / "memory"
+    service = MemoryMaintenanceService(StaticLLM())  # type: ignore[arg-type]
+    service._mark_pending(waiting, memory)
+    _record_retry_attempt(memory, waiting)
+    assert not service.needs_idle_tick(memory)
+    service._mark_pending(eligible, memory)
+    assert service.needs_idle_tick(memory)
+    compile_job, dream_job = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_compilation_unlocked", compile_job)
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_dream_unlocked", dream_job)
+
+    assert await service.run_idle_maintenance(memory)
+    jobs = {"compile": compile_job, "dream": dream_job}
+    jobs[eligible].assert_awaited_once()
+    jobs[waiting].assert_not_awaited()
+    assert service._is_pending(waiting, memory)
+    assert not service._is_pending(eligible, memory)
+    assert not service.needs_idle_tick(memory)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_succeeds", [True, False], ids=["completed", "retry"])
+async def test_queued_dream_rechecks_pending_after_idle_compile(tmp_path, monkeypatch, idle_succeeds):
+    """A turn can make Dream due while an idle tick holds the maintenance lock."""
+    from engine.memory.dream import DREAM_INTERVAL
+
+    memory = tmp_path / "memory"
+    service = MemoryMaintenanceService(StaticLLM(), defer_maintenance=True)
+    service.request_compilation(memory)
+    (memory / ".dream_counter").write_text(str(DREAM_INTERVAL - 1), encoding="utf-8")
+    compiling, release = asyncio.Event(), asyncio.Event()
+
+    async def compile_batch(self, memory_dir):
+        compiling.set()
+        await release.wait()
+        return True
+
+    dream = AsyncMock(side_effect=[idle_succeeds, True])
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_compilation_unlocked", compile_batch)
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_dream_unlocked", dream)
+    idle = asyncio.create_task(service.run_idle_maintenance(memory))
+    try:
+        await asyncio.wait_for(compiling.wait(), 2)
+        assert await asyncio.wait_for(service.record_turn(tmp_path, "turn", "ok", True), 2)
+        assert service.maintenance_status(memory)["dream"] == "running"
+        dream.assert_not_awaited()
+    finally:
+        release.set()
+        result = await asyncio.wait_for(idle, 3)
+        await asyncio.wait_for(service.wait_for_pending_tasks(memory), 3)
+
+    assert result is idle_succeeds
+    assert dream.await_count == (1 if idle_succeeds else 2)
+    assert service.maintenance_status(memory)["dream"] == "idle"
+    assert (memory / ".dream_counter").read_text(encoding="utf-8") == "0"
+
+
 def test_deferred_schedule_respects_dream_cooldown(tmp_path: Path) -> None:
     memory_dir = tmp_path / "memory"
     memory_dir.mkdir()
@@ -618,6 +855,176 @@ def test_deferred_schedule_respects_dream_cooldown(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Background-task bookkeeping
 # ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_cancel_profile_maintenance_keeps_pending_work_and_other_profiles(tmp_path, monkeypatch):
+    profile = tmp_path / "agent"
+    compile_dir = profile / "projects" / ("a" * 64) / "memory"
+    dream_dir = profile / "projects" / ("b" * 64) / "memory"
+    other = tmp_path / "agent-other" / "projects" / ("a" * 64) / "memory"
+    started = {path: asyncio.Event() for path in (compile_dir, dream_dir, other)}
+    release = asyncio.Event()
+
+    async def maintain(self, memory_dir):
+        started[memory_dir].set()
+        await release.wait()
+        return True
+
+    service = MemoryMaintenanceService(StaticLLM(), defer_maintenance=True)
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_compilation_unlocked", maintain)
+    monkeypatch.setattr(MemoryMaintenanceService, "_run_dream_unlocked", maintain)
+    try:
+        await service._schedule_compilation(compile_dir)
+        await service._schedule_dream(dream_dir)
+        await service._schedule_compilation(other)
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started.values())), 2)
+        await asyncio.wait_for(service.cancel_background_tasks(profile), 2)
+        assert service.maintenance_status(compile_dir)["compile"] == "pending"
+        assert service.maintenance_status(dream_dir)["dream"] == "pending"
+        assert service.maintenance_status(other)["compile"] == "running"
+    finally:
+        release.set()
+        for path in started:
+            await service.wait_for_pending_tasks(path)
+
+    for path in (compile_dir, dream_dir):
+        assert service.needs_idle_tick(path)
+        assert await service.run_idle_maintenance(path)
+        assert not service.needs_idle_tick(path)
+    assert service.maintenance_status(other)["compile"] == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX daemon lock")
+@pytest.mark.parametrize("change", ["moved", "replaced", "link", "marker"])
+async def test_idle_store_changes_while_waiting_for_maintenance_lock(tmp_path, monkeypatch, change):
+    from engine.memory import _files
+
+    memory = tmp_path / "agent" / "projects" / ("a" * 64) / "memory"
+    original, other = tmp_path / "original", tmp_path / "other"
+    service = MemoryMaintenanceService(StaticLLM())
+    service.request_compilation(memory)
+    service.request_compilation(other)
+    compile_batch = AsyncMock(return_value=True)
+    monkeypatch.setattr(MemoryMaintenanceService, "_compile_batch", compile_batch)
+    waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    acquire = _files._acquire_lock_handle
+
+    def observe(*args, **kwargs):
+        try:
+            return acquire(*args, **kwargs)
+        except BlockingIOError:
+            loop.call_soon_threadsafe(waiting.set)
+            raise
+
+    with _files.interprocess_file_lock(memory / ".maintenance"):
+        monkeypatch.setattr(_files, "_acquire_lock_handle", observe)
+        job = asyncio.create_task(service.run_idle_maintenance(memory))
+        await asyncio.wait_for(waiting.wait(), 3)
+        if change == "marker":
+            (memory / ".compile_retry_attempt").symlink_to(other / "marker")
+        else:
+            memory.rename(original)
+            if change == "replaced":
+                service.request_compilation(memory)
+            elif change == "link":
+                memory.symlink_to(other, target_is_directory=True)
+
+    with pytest.raises((OSError, ValueError)):
+        await asyncio.wait_for(job, 3)
+    compile_batch.assert_not_awaited()
+    assert not (other / ".maintenance.lock").exists()
+    if change == "moved":
+        assert not memory.exists()
+    if change == "replaced":
+        assert not (memory / ".maintenance.lock").exists()
+        assert service.needs_idle_tick(memory)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX daemon lock")
+async def test_shutdown_cancels_unacquired_maintenance_lock(tmp_path, monkeypatch):
+    from engine.memory import _files
+
+    profile = tmp_path / "agent"
+    memory = profile / "projects" / ("a" * 64) / "memory"
+    service = MemoryMaintenanceService(StaticLLM(), defer_maintenance=True)
+    attempted = asyncio.Event()
+    acquire = _files._acquire_lock_handle
+    loop = asyncio.get_running_loop()
+
+    def observe(*args, **kwargs):
+        loop.call_soon_threadsafe(attempted.set)
+        return acquire(*args, **kwargs)
+
+    with _files.interprocess_file_lock(memory / ".maintenance"):
+        monkeypatch.setattr(_files, "_acquire_lock_handle", observe)
+        await service._schedule_compilation(memory)
+        await asyncio.wait_for(attempted.wait(), 2)
+        stop = asyncio.create_task(service.cancel_background_tasks(profile))
+        done, _ = await asyncio.wait({stop}, timeout=1)
+    await asyncio.wait_for(stop, 2)
+    assert done, "shutdown waited for an unrelated process to release its lock"
+    assert service.needs_idle_tick(memory)
+    assert await service.run_idle_maintenance(memory)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["compile", "dream", "lock"])
+async def test_repeated_cancellation_waits_for_memory_file_workers(tmp_path, monkeypatch, operation):
+    import threading
+    from engine.memory import _files
+
+    memory = tmp_path / "memory"
+    service = MemoryMaintenanceService(StaticLLM(), defer_maintenance=True)
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    completed = []
+
+    def block(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        completed.append(operation)
+
+    if operation == "lock":
+        # Interrupt acquisition after the thread has opened the lock. The
+        # coroutine must release that file descriptor before propagating cancel.
+        acquire = _files._acquire_lock_handle
+        handles = []
+
+        def slow_acquire(target, **kwargs):
+            handles.append(acquire(target, **kwargs))
+            block()
+            return handles[-1]
+
+        monkeypatch.setattr(_files, "_acquire_lock_handle", slow_acquire)
+    elif operation == "compile":
+        monkeypatch.setattr("engine.memory.compile.ensure_durable_template", block)
+    else:
+        monkeypatch.setattr("engine.memory.dream._cleanup_log", block)
+
+    kind = "dream" if operation == "dream" else "compile"
+    if kind == "dream":
+        await service._schedule_dream(memory)
+    else:
+        await service._schedule_compilation(memory)
+    task = service._background_tasks[memory.resolve(), kind]
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        for _ in range(2):
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.05)
+            assert not done, "memory operation released its lock before file work finished"
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    assert completed == [operation]
+    if operation == "lock":
+        assert handles[0].closed
+    assert service.needs_idle_tick(memory)
+
 
 @pytest.mark.asyncio
 async def test_background_task_finish_does_not_evict_a_new_registration(

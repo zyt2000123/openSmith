@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from common.database import dedicated_connection
 
-from ..database import get_app_db, message_write_slot
+from ..database import get_app_db, message_write_slot, task_transaction
 
 
 class SessionRepo:
@@ -16,8 +16,8 @@ class SessionRepo:
         rows = await db.execute_fetchall(
             "SELECT s.id, s.agent_id, s.identity_id, s.model_profile, s.title, s.created_at, "
             "  s.session_kind, s.parent_session_id, s.snapshot_cutoff_message_id, "
-            "  (SELECT content FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC LIMIT 1) as last_message_preview, "
-            "  (SELECT created_at FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC LIMIT 1) as last_message_at, "
+            "  (SELECT content FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) as last_message_preview, "
+            "  (SELECT created_at FROM messages m WHERE m.session_id=s.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) as last_message_at, "
             "  (SELECT count(*) FROM messages m WHERE m.session_id=s.id) as message_count "
             f"FROM sessions s WHERE s.agent_id=?{kind_filter} ORDER BY s.created_at DESC",
             (agent_id,),
@@ -225,11 +225,10 @@ class SessionRepo:
         """Fetch the last N messages in chronological order (DB-side LIMIT)."""
         db = await get_app_db()
         rows = await db.execute_fetchall(
-            "SELECT * FROM (SELECT * FROM messages WHERE session_id=? "
-            "ORDER BY created_at DESC LIMIT ?) sub ORDER BY created_at ASC",
+            "SELECT * FROM messages WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (session_id, limit),
         )
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     async def get_context(self, session_id: str) -> dict:
         db = await get_app_db()
@@ -277,7 +276,7 @@ class SessionRepo:
         effective_limit = limit if limit > 0 else 200
         if max_content_bytes is None:
             rows = await db.execute_fetchall(
-                "SELECT * FROM messages WHERE session_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                "SELECT * FROM messages WHERE session_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
                 (session_id, effective_limit, offset),
             )
             return [dict(r) for r in rows]
@@ -286,7 +285,7 @@ class SessionRepo:
         rows: list[dict] = []
         total = 0
         cursor = await db.execute(
-            "SELECT * FROM messages WHERE session_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+            "SELECT * FROM messages WHERE session_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             (session_id, effective_limit, offset),
         )
         async for row in cursor:
@@ -387,6 +386,20 @@ class SessionRepo:
             "parent_message_id": parent_message_id,
             "created_at": now,
         }
+
+    async def deliver_reply(self, run_id: str) -> None:
+        """Insert and acknowledge together. Retrying delivery never reruns tools."""
+        async with message_write_slot(), task_transaction() as db:
+            await db.execute(
+                "INSERT INTO messages (id, session_id, role, content, created_at) "
+                "SELECT ?, delivery_session_id, 'assistant', output, finished_at FROM auto_task_runs "
+                "WHERE id=? AND status='completed' AND delivery_session_id IS NOT NULL",
+                (uuid.uuid4().hex[:12], run_id),
+            )
+            await db.execute(
+                "UPDATE auto_task_runs SET delivery_session_id=NULL WHERE id=? AND status='completed'",
+                (run_id,),
+            )
 
     async def get_steering_messages(
         self,

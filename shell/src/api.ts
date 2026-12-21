@@ -4,6 +4,26 @@ import { sanitizeTerminalText, sanitizeUnknownText } from "./sanitize.js";
 import { parseSmithUiPayload, type SmithUiPayload } from "./smith-ui-schema.js";
 
 export const CONTEXT_DISPLAY_WINDOW = 128_000;
+export const NOT_READY_STATUS = "Not connected. Press Ctrl+R to keep this draft and reconnect, or run /reconnect.";
+
+// The terminal has one backend. Revoke even callers that already captured a
+// URL (HUD timers, in-flight auth reads) when we start checking its identity.
+// The anonymous health and OpenAPI probes do not use this transport.
+let connection = new AbortController();
+
+export function suspendApiRequests(): void {
+  connection.abort(new Error(NOT_READY_STATUS));
+}
+
+export function resumeApiRequests(): void {
+  if (connection.signal.aborted) connection = new AbortController();
+}
+
+function connectionSignal(baseUrl: string, signal?: AbortSignal): AbortSignal {
+  if (!baseUrl) throw new Error(NOT_READY_STATUS);
+  connection.signal.throwIfAborted();
+  return signal ? AbortSignal.any([signal, connection.signal]) : connection.signal;
+}
 
 export type LlmUsage = "interactive" | "gate" | "background";
 export type LlmTimeoutField = "connect" | "read" | "stream_read" | "write" | "pool";
@@ -446,9 +466,11 @@ function buildUrl(baseUrl: string, pathname: string): string {
 }
 
 async function request<T>(baseUrl: string, pathname: string, options: RequestOptions = {}): Promise<T> {
+  const signal = connectionSignal(baseUrl, options.signal);
   const authHeaders = await localAuthHeaders();
+  signal.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const timeout = createTimeoutSignal(timeoutMs, options.signal);
+  const timeout = createTimeoutSignal(timeoutMs, signal);
   try {
     const response = await fetch(buildUrl(baseUrl, pathname), {
       method: options.method ?? "GET",
@@ -910,8 +932,10 @@ export async function steerSession(
   content: string,
   runId?: string | null,
 ): Promise<SteerResult> {
+  const signal = connectionSignal(baseUrl);
   const authHeaders = await localAuthHeaders();
-  const timeout = createTimeoutSignal(DEFAULT_REQUEST_TIMEOUT_MS);
+  signal.throwIfAborted();
+  const timeout = createTimeoutSignal(DEFAULT_REQUEST_TIMEOUT_MS, signal);
   try {
     const response = await fetch(buildUrl(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/steer`), {
       method: "POST",
@@ -1450,9 +1474,11 @@ async function* streamRequest(
   body: unknown,
   options: StreamOptions = {},
 ): AsyncGenerator<StreamEvent, void, void> {
+  const signal = connectionSignal(baseUrl, options.signal);
   const authHeaders = await localAuthHeaders();
+  signal.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
-  const timeout = createTimeoutSignal(timeoutMs, options.signal);
+  const timeout = createTimeoutSignal(timeoutMs, signal);
   try {
     const response = await fetch(buildUrl(baseUrl, pathname), {
       method: "POST",

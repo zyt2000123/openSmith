@@ -33,9 +33,24 @@ class FakeAutoTaskRepo:
     def __init__(self) -> None:
         self.updates: list[dict] = []
         self.finished: list[dict] = []
+        self.claimed: dict[str, dict] = {}
 
     async def get(self, task_id: str) -> dict:
-        return _task(task_id)
+        return self.claimed.get(task_id, _task(task_id))
+
+    async def pending_deliveries(self):
+        return []
+
+    async def claim_for_run(self, task, *, due_at):
+        token = await self.claim_running(task["id"])
+        if token is None:
+            return None
+        self.claimed[task["id"]] = {**task, "lease_token": token}
+        return task, token, await self.create_run(task["id"], lease_token=token)
+
+    async def enter_run(self, task, run_id, lease_token, session_id, identity_id):
+        self.prompt = (session_id, task["agent_id"], f"[自动] {task['title']}", identity_id)
+        return True
 
     async def claim_running(self, task_id: str) -> str | None:
         return "lease-token"
@@ -48,6 +63,7 @@ class FakeAutoTaskRepo:
         lease_token: str,
         *,
         retry_count: int | None = None,
+        expected: dict | None = None,
     ) -> bool:
         self.updates.append({
             "task_id": task_id,
@@ -65,7 +81,7 @@ class FakeAutoTaskRepo:
     async def update(self, task_id: str, updates: dict):
         self.updates.append(dict(updates))
 
-    async def create_run(self, task_id: str) -> dict:
+    async def create_run(self, task_id: str, *, lease_token: str) -> dict:
         return {
             "id": "run-1",
             "auto_task_id": task_id,
@@ -85,6 +101,7 @@ class FakeAutoTaskRepo:
         *,
         auto_task_id: str | None = None,
         lease_token: str | None = None,
+        delivery_session_id: str | None = None,
     ) -> dict:
         row = {
             "id": run_id,
@@ -357,7 +374,9 @@ async def test_auto_task_pins_its_generated_session_to_the_resolved_identity(
     finished = await _run_to_completion(service, task)
 
     assert finished["status"] == "completed"
-    assert session_repo.created == [("smith-id", "[自动] 合同检查", "legal")]
+    sid, agent_id, title, identity = task_repo.prompt
+    assert (agent_id, title, identity) == ("smith-id", "[自动] 合同检查", "legal")
+    assert sid and captured["runtime"] == ("smith-id", "Smith", sid)
     assert captured["request"].identity_id == "legal"
     assert captured["request"].working_dir == "/workspace/contracts"
 
@@ -421,7 +440,7 @@ async def test_failed_run_is_recorded_before_the_lease_is_released(
             self.lease_held = True
             self.forced: list[str] = []
 
-        async def finish_task(self, task_id, status, next_run_at, lease_token, *, retry_count=None) -> bool:
+        async def finish_task(self, task_id, status, next_run_at, lease_token, *, retry_count=None, expected=None) -> bool:
             self.lease_held = False  # releasing the lease nulls the token
             return await super().finish_task(
                 task_id, status, next_run_at, lease_token, retry_count=retry_count
@@ -429,7 +448,7 @@ async def test_failed_run_is_recorded_before_the_lease_is_released(
 
         async def finish_run(
             self, run_id, status, output, error=None, *,
-            auto_task_id=None, lease_token=None, force=False,
+            auto_task_id=None, lease_token=None, force=False, delivery_session_id=None,
         ) -> dict | None:
             if auto_task_id is not None and not force and not self.lease_held:
                 return None  # the production gate: lease no longer held
@@ -552,6 +571,7 @@ async def test_completed_run_is_recorded_completed_when_the_lease_is_lost(
             lease_token: str,
             *,
             retry_count: int | None = None,
+            expected: dict | None = None,
         ) -> bool:
             return False
 
@@ -599,6 +619,7 @@ async def test_completed_run_survives_a_finish_task_exception(
             lease_token: str,
             *,
             retry_count: int | None = None,
+            expected: dict | None = None,
         ) -> bool:
             self.finish_task_attempts += 1
             raise RuntimeError("database is locked")
@@ -687,7 +708,7 @@ async def test_schedule_edited_mid_run_takes_effect_on_completion(
         async def get(self, task_id: str) -> dict:
             # The user switched the task to manual after it was claimed and while
             # the engine turn was still running.
-            return _task(task_id, trigger_type="manual", trigger_config="")
+            return _task(task_id, trigger_type="manual", trigger_config="", lease_token="lease-token")
 
     async def ok_reply(request, runtime, services):
         return SimpleNamespace(text="done")
@@ -767,8 +788,8 @@ async def test_manual_trigger_respects_the_concurrency_cap(
     service = AutoTaskService(task_repo, FakeProfileRepo(), FakeSessionRepo())
 
     started = []
-    for _ in range(auto_task_service_module._MAX_CONCURRENT_RUNS):
-        started.append(await service.start_auto_task(_task()))
+    for index in range(auto_task_service_module._MAX_CONCURRENT_RUNS):
+        started.append(await service.start_auto_task(_task(f"active-{index}")))
     assert all(item is not None for item in started)
     # At the cap, start_auto_task must refuse rather than spawn a 5th run.
     assert await service.start_auto_task(_task()) is None
@@ -791,8 +812,8 @@ async def test_trigger_returns_429_when_at_the_cap(
     task_repo = FakeAutoTaskRepo()
     service = AutoTaskService(task_repo, FakeProfileRepo(), FakeSessionRepo())
 
-    for _ in range(auto_task_service_module._MAX_CONCURRENT_RUNS):
-        assert await service.start_auto_task(_task()) is not None
+    for index in range(auto_task_service_module._MAX_CONCURRENT_RUNS):
+        assert await service.start_auto_task(_task(f"active-{index}")) is not None
 
     with pytest.raises(HTTPException) as exc_info:
         await service.trigger_auto_task("smith-id", "task-1")

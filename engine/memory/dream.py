@@ -11,7 +11,6 @@ same facts with a second LLM pass and no new information.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -26,6 +25,7 @@ from ._files import (
     MEMORY_LAYER_FILES,
     atomic_write_text,
     interprocess_file_lock,
+    run_memory_write,
     safe_file_in_dir,
     safe_markdown_files,
     sanitize_memory_text,
@@ -100,29 +100,29 @@ async def run_dream(
     """Sanitize the rendered memory files, then reclaim consumed event evidence."""
     report = DreamReport()
 
-    cleanup_recovery_error = await asyncio.to_thread(_recover_dream_cleanup, memory_dir)
+    cleanup_recovery_error = await run_memory_write(_recover_dream_cleanup, memory_dir)
     if cleanup_recovery_error:
         error = f"cleanup recovery: {cleanup_recovery_error}"
         report.errors.append(error)
-        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
+        await run_memory_write(_record_dream_failure, memory_dir, error)
         logger.warning("dream cleanup recovery failed: %s", cleanup_recovery_error)
         return report
 
     try:
-        await asyncio.to_thread(_sanitize_all_layers, memory_dir, report)
+        await run_memory_write(_sanitize_all_layers, memory_dir, report)
     except Exception as exc:
         error = f"sanitation: {type(exc).__name__}: {exc}"
         report.errors.append(error)
-        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
+        await run_memory_write(_record_dream_failure, memory_dir, error)
         logger.warning("dream sanitation failed", exc_info=True)
         return report
 
     try:
-        await asyncio.to_thread(_cleanup_log, memory_dir, report)
+        await run_memory_write(_cleanup_log, memory_dir, report)
     except Exception as exc:
         error = f"cleanup: {type(exc).__name__}: {exc}"
         report.errors.append(error)
-        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
+        await run_memory_write(_record_dream_failure, memory_dir, error)
         logger.warning("dream evidence cleanup failed", exc_info=True)
 
     # Snapshots are taken on every accepted compile, every sanitize and both
@@ -130,12 +130,12 @@ async def run_dream(
     # the one low-frequency pass that can absorb a repack, and it runs whether
     # or not the cleanup above succeeded, because the objects are there either
     # way.
-    await asyncio.to_thread(compact_snapshots, memory_dir.parent)
+    await run_memory_write(compact_snapshots, memory_dir.parent)
     if context_root(memory_dir) != memory_dir.parent:
-        await asyncio.to_thread(compact_snapshots, context_root(memory_dir))
+        await run_memory_write(compact_snapshots, context_root(memory_dir))
 
     if not report.errors:
-        await asyncio.to_thread(
+        await run_memory_write(
             append_memory_history,
             memory_dir,
             target="dream",

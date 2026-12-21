@@ -12,16 +12,24 @@ import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, ClassVar
+from typing import AsyncIterator, ClassVar, Literal
 
 from engine.llm.port import LLMPort
-from engine.memory._files import async_interprocess_file_lock, atomic_write_text
+from engine.memory._files import (
+    async_interprocess_file_lock,
+    atomic_write_text,
+    maintenance_marker_exists,
+    read_maintenance_number,
+    run_memory_write,
+)
+from engine.memory.projects import expect_memory_directory, memory_directory_id, pin_memory_directory
 
 logger = logging.getLogger(__name__)
-# Three policy views may each consume a generator/reviewer round. This timeout
-# is for explicit/idle maintenance; production turn finalization defers this
-# work when the runtime owns shared LLM clients.
+# Compilation and Dream have separate deadlines. Give the outer idle/daily
+# hook time for both operations, lock acquisition and cleanup. Interactive
+# hooks retain their short budget and schedule this work in the background.
 _MEMORY_MAINTENANCE_TIMEOUT_SECONDS = 900.0
+MEMORY_TICK_TIMEOUT_SECONDS = 2 * _MEMORY_MAINTENANCE_TIMEOUT_SECONDS + 300
 _COMPILE_PENDING_FILE = ".compile_pending"
 _DREAM_PENDING_FILE = ".dream_pending"
 MAINTENANCE_KINDS: tuple[str, ...] = ("compile", "dream")
@@ -113,7 +121,7 @@ class MemoryMaintenanceService:
                     compile_maintenance = (
                         self._schedule_compilation
                         if self.defer_maintenance
-                        else self._run_compilation_unlocked
+                        else self._compile_batch
                     )
                     dream_maintenance = (
                         self._schedule_dream
@@ -139,10 +147,8 @@ class MemoryMaintenanceService:
     async def run_compile(self, memory_dir: Path) -> bool:
         """Compile recent and durable memory for an explicit trigger."""
         async with self._operation_lock(memory_dir):
-            completed = await self._run_compilation_unlocked(memory_dir)
-            if completed:
-                self._mark_completed("compile", memory_dir)
-            return completed
+            self._mark_pending("compile", memory_dir)
+            return await self._compile_batch(memory_dir)
 
     async def run_dream(self, memory_dir: Path) -> bool:
         """Run Dream maintenance for an explicit trigger."""
@@ -153,19 +159,46 @@ class MemoryMaintenanceService:
             return completed
 
     async def run_idle_maintenance(self, memory_dir: Path) -> bool:
-        """Retry only maintenance that was due or previously left pending."""
-        async with self._operation_lock(memory_dir):
-            compiled = True
-            dreamed = True
-            if self._is_pending("compile", memory_dir):
-                compiled = await self._run_compilation_unlocked(memory_dir)
-                if compiled:
-                    self._mark_completed("compile", memory_dir)
-            if self._is_pending("dream", memory_dir):
-                dreamed = await self._run_dream_unlocked(memory_dir)
-                if dreamed:
-                    self._mark_completed("dream", memory_dir)
-            return compiled and dreamed
+        """Report the result of eligible work, leaving cooling operations pending."""
+        from engine.memory.store import _in_retry_cooldown
+
+        with pin_memory_directory(memory_dir) as (identity, fd), expect_memory_directory(memory_dir, identity):
+            async with self._operation_lock(memory_dir, directory_fd=fd):
+                completed = True
+                for kind in MAINTENANCE_KINDS:
+                    memory_directory_id(memory_dir)
+                    pending = self._is_pending(kind, memory_dir, strict=True)
+                    due = pending and not _in_retry_cooldown(memory_dir, kind, strict=True)
+                    memory_directory_id(memory_dir)
+                    if not due:
+                        continue
+                    if kind == "compile":
+                        completed = await self._compile_batch(memory_dir)
+                    elif await self._run_dream_unlocked(memory_dir):
+                        memory_directory_id(memory_dir)
+                        self._mark_completed("dream", memory_dir)
+                    else:
+                        completed = False
+                return completed
+
+    async def _compile_batch(self, memory_dir: Path) -> bool:
+        """Finish one bounded batch without acknowledging a concurrent append."""
+        from engine.memory.compile import has_uncompiled_evidence
+
+        if not await self._run_compilation_unlocked(memory_dir):
+            return False
+
+        def finish() -> None:
+            if has_uncompiled_evidence(memory_dir):
+                self._mark_pending("compile", memory_dir)
+            else:
+                self._mark_completed("compile", memory_dir)
+
+        # Serialize only the final cursor check and marker update with appends.
+        # In particular, never block a conversation during model generation.
+        async with self._evidence_lock(memory_dir):
+            await run_memory_write(finish)
+        return True
 
     async def _run_compilation_unlocked(self, memory_dir: Path) -> bool:
         from engine.memory.store import _in_retry_cooldown, _record_retry_attempt
@@ -175,22 +208,11 @@ class MemoryMaintenanceService:
         try:
             from engine.memory.compile import run_compilation
 
-            report = await asyncio.wait_for(
-                run_compilation(
-                    memory_dir,
-                    self.llm,
-                    reviewer=self.reviewer,
-                    raise_on_error=True,
-                    allow_partial_progress=True,
-                    return_diagnostics=True,
-                ),
-                timeout=_MEMORY_MAINTENANCE_TIMEOUT_SECONDS,
-            )
-            result = report["results"]
-            errors = report["errors"]
-            if result.get("context") and not result.get("durable"):
-                logger.info("context memory compiled; durable memory remains pending review")
-            return not errors
+            async with asyncio.timeout(_MEMORY_MAINTENANCE_TIMEOUT_SECONDS):
+                # Each view commits independently. Preserve the failure cause
+                # for backoff even when the other view already progressed.
+                await run_compilation(memory_dir, self.llm, reviewer=self.reviewer, raise_on_error=True)
+            return True
         except Exception as exc:
             logger.warning("conversation-memory compilation failed", exc_info=True)
             if _failure_needs_backoff(exc=exc):
@@ -255,13 +277,37 @@ class MemoryMaintenanceService:
 
     async def _run_background_compilation(self, memory_dir: Path) -> None:
         async with self._operation_lock(memory_dir):
-            if await self._run_compilation_unlocked(memory_dir):
-                self._mark_completed("compile", memory_dir)
+            if self._is_pending("compile", memory_dir):
+                await self._compile_batch(memory_dir)
 
     async def _run_background_dream(self, memory_dir: Path) -> None:
         async with self._operation_lock(memory_dir):
+            # An idle pass may have handled this turn while we waited for the lock.
+            if not self._is_pending("dream", memory_dir):
+                return
             if await self._run_dream_unlocked(memory_dir):
                 self._mark_completed("dream", memory_dir)
+
+    @classmethod
+    async def cancel_background_tasks(cls, profile_dir: Path) -> None:
+        """Drain this profile's deferred turn work after its producers stop.
+
+        Scheduling persists pending markers before creating tasks. Cancelling
+        unfinished work leaves those markers for the next idle tick.
+        """
+        from engine.memory.projects import context_root
+
+        profile = profile_dir.resolve()
+        tasks = [
+            task
+            for (path, _), task in cls._background_tasks.items()
+            if context_root(path) == profile and not task.done()
+        ]
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def wait_for_pending_tasks(self, memory_dir: Path) -> None:
         """Wait for currently scheduled maintenance; primarily useful to callers/tests."""
@@ -285,10 +331,8 @@ class MemoryMaintenanceService:
             # Dream reclaims an expired prefix by rewriting recent.jsonl, which
             # is the one maintenance step an evidence append can actually race.
             async with self._evidence_lock(memory_dir):
-                report = await asyncio.wait_for(
-                    run_dream(memory_dir, self.llm, reviewer=self.reviewer),
-                    timeout=_MEMORY_MAINTENANCE_TIMEOUT_SECONDS,
-                )
+                async with asyncio.timeout(_MEMORY_MAINTENANCE_TIMEOUT_SECONDS):
+                    report = await run_dream(memory_dir, self.llm, reviewer=self.reviewer)
             # Dream runs on a low-frequency cadence: apply audit-log retention here.
             try:
                 from engine.memory.history import trim_memory_history
@@ -338,9 +382,11 @@ class MemoryMaintenanceService:
 
     @classmethod
     @asynccontextmanager
-    async def _operation_lock(cls, memory_dir: Path) -> AsyncIterator[None]:
+    async def _operation_lock(
+        cls, memory_dir: Path, *, directory_fd: int | None = None,
+    ) -> AsyncIterator[None]:
         async with cls._lock_for(memory_dir):
-            async with async_interprocess_file_lock(memory_dir / ".maintenance"):
+            async with async_interprocess_file_lock(memory_dir / ".maintenance", directory_fd=directory_fd):
                 yield
 
     @classmethod
@@ -384,13 +430,28 @@ class MemoryMaintenanceService:
 
     @classmethod
     def needs_idle_tick(cls, memory_dir: Path) -> bool:
-        """Filter the idle scan without loading every project's audit history."""
+        return cls.idle_tick_state(memory_dir) in ("ready", "mixed")
+
+    @classmethod
+    def idle_tick_state(cls, memory_dir: Path) -> Literal["idle", "deferred", "ready", "mixed"]:
+        """A project may have one eligible operation and another still cooling."""
+        from engine.memory.store import _in_retry_cooldown
+
         root = memory_dir.resolve()
         for kind in MAINTENANCE_KINDS:
             task = cls._background_tasks.get((root, kind))
             if task is not None and not task.done():
-                return False
-        return any(cls._is_pending(kind, memory_dir) for kind in MAINTENANCE_KINDS)
+                return "deferred"
+        ready = deferred = False
+        for kind in MAINTENANCE_KINDS:
+            if cls._is_pending(kind, memory_dir, strict=True):
+                if _in_retry_cooldown(memory_dir, kind, strict=True):
+                    deferred = True
+                else:
+                    ready = True
+        if ready:
+            return "mixed" if deferred else "ready"
+        return "deferred" if deferred else "idle"
 
     @classmethod
     def request_compilation(cls, memory_dir: Path) -> None:
@@ -433,10 +494,10 @@ class MemoryMaintenanceService:
         return status
 
     @classmethod
-    def _is_pending(cls, kind: str, memory_dir: Path) -> bool:
-        if cls._pending_path(kind, memory_dir).is_file():
-            return True
+    def _is_pending(cls, kind: str, memory_dir: Path, *, strict: bool = False) -> bool:
         try:
+            if maintenance_marker_exists(cls._pending_path(kind, memory_dir)):
+                return True
             if kind == "compile":
                 from engine.memory.store import _COMPILE_INTERVAL
 
@@ -447,10 +508,14 @@ class MemoryMaintenanceService:
                 threshold = DREAM_INTERVAL
             else:
                 raise ValueError(f"unknown memory maintenance kind: {kind}")
-            counter = int((memory_dir / f".{kind}_counter").read_text(encoding="utf-8"))
+            counter = int(read_maintenance_number(memory_dir / f".{kind}_counter"))
         except FileNotFoundError:
             return False
-        except (OSError, ValueError):
+        except OSError:
+            if strict:
+                raise
+            return True
+        except ValueError:
             # A malformed counter should be retried and repaired, never suppress
             # maintenance indefinitely.
             return True

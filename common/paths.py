@@ -35,6 +35,11 @@ def _ensure_real_path(path: Path, *, label: str = "path") -> None:
             raise RuntimeError(f"Refusing to use symlinked {label}: {current}")
 
 
+def default_data_dir() -> Path:
+    """Locate runtime data without requiring the installation's project assets."""
+    return Path.home() / ".agent-smith"
+
+
 def _default_project_root() -> Path:
     configured_root = os.environ.get(PROJECT_ROOT_ENV)
     if configured_root:
@@ -185,7 +190,7 @@ class AppPaths:
     @classmethod
     def defaults(cls) -> AppPaths:
         return cls(
-            data_dir=Path.home() / ".agent-smith",
+            data_dir=default_data_dir(),
             project_root=_default_project_root(),
         )
 

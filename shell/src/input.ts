@@ -72,7 +72,8 @@ function handleSetupInput(key: Key, options: ShellInputOptions): void {
     // "chat", not "welcome": the save path already returns to chat, and from
     // welcome the history keys do nothing, so Esc appeared to need pressing
     // twice.
-    options.getState().set({ mode: "chat", panel: "chat", inputValue: "", statusLine: "Back." });
+    const state = options.getState();
+    state.set({ mode: "chat", panel: "chat", inputValue: state.chatDraft, chatDraft: "", statusLine: "Back." });
   }
 }
 
@@ -500,6 +501,10 @@ function handlePickerInput(key: Key, options: ShellInputOptions): boolean {
 }
 
 function handleViewInput(input: string, key: Key, options: ShellInputOptions): boolean {
+  if (key.ctrl && input === "r" && options.mode === "chat" && !options.getState().baseUrl) {
+    void options.bridge.boot();
+    return true;
+  }
   return (
     handleChannelToggle(input, key, options) ||
     handleViewToggle(input, key, options) ||

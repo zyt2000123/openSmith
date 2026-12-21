@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { createTimeoutSignal } from "./api.js";
 
-const DEFAULT_SERVER_URL = "http://127.0.0.1:8140";
+export const DEFAULT_SERVER_URL = "http://127.0.0.1:8140";
 const SERVER_PROBE_TIMEOUT_MS = 3_000;
 const SERVER_STARTUP_TIMEOUT_MS = 30_000;
 export const REQUIRED_API_OPERATIONS = [
@@ -16,9 +16,14 @@ export const REQUIRED_API_OPERATIONS = [
   { method: "POST", path: "/api/config/llm" },
   { method: "GET", path: "/api/agent" },
   { method: "POST", path: "/api/agent/ensure" },
+  { method: "POST", path: "/api/agent/doctor/probe" },
   { method: "PUT", path: "/api/agent/project-instructions" },
   { method: "GET", path: "/api/agent/sessions" },
   { method: "POST", path: "/api/agent/sessions" },
+  { method: "POST", path: "/api/agent/sessions/side" },
+  { method: "POST", path: "/api/agent/sessions/{session_id}/side" },
+  { method: "POST", path: "/api/agent/sessions/{side_id}/promote" },
+  { method: "POST", path: "/api/agent/sessions/{session_id}/steer" },
   { method: "GET", path: "/api/agent/sessions/{session_id}/messages" },
   { method: "POST", path: "/api/agent/sessions/{session_id}/messages/stream" },
   { method: "PATCH", path: "/api/agent/sessions/{session_id}/model" },
@@ -148,10 +153,16 @@ function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): boolea
   }
 }
 
+// Node sets only signalCode when a child terminates on a signal. Its process
+// group ID can be reused after exit, so never signal that ID again.
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 function cleanupOwnedServer(): void {
   const child = ownedServer;
   ownedServer = null;
-  if (!child || child.exitCode !== null) return;
+  if (!child || hasExited(child)) return;
 
   // Last-resort reap for paths that cannot await: the process 'exit' event.  A
   // setTimeout scheduled here never fires — the event loop is already tearing
@@ -175,7 +186,7 @@ export function stopOwnedServer(): Promise<void> {
 
 async function performStopOwnedServer(): Promise<void> {
   const child = ownedServer;
-  if (!child || child.exitCode !== null) return;
+  if (!child || hasExited(child)) return;
   // Do NOT clear ownedServer here: if the child survives the hard timeout, the
   // sync `exit`-event fallback (cleanupOwnedServer) must still be able to see
   // and signal it instead of leaving a port-holding orphan unreachable.
@@ -186,14 +197,14 @@ async function performStopOwnedServer(): Promise<void> {
       // Only forget the child once it has actually exited: an 'error' event can
       // fire while the child still lives, and nulling early would leave the
       // sync exit-handler fallback unable to reap a still-alive orphan.
-      if (child.exitCode !== null && ownedServer === child) ownedServer = null;
+      if (hasExited(child) && ownedServer === child) ownedServer = null;
       resolve();
     };
     const escalation = setTimeout(() => {
       // Only escalate while the child is still alive; an unconditional SIGKILL
       // on the group could hit an unrelated process group whose leader PID was
       // reused after a prompt child exit.
-      if (child.exitCode === null) signalProcessGroup(child, "SIGKILL");
+      if (!hasExited(child)) signalProcessGroup(child, "SIGKILL");
     }, SERVER_TERMINATION_GRACE_MS);
     const hard = setTimeout(finish, SERVER_TERMINATION_HARD_TIMEOUT_MS);
     hard.unref?.();
@@ -211,12 +222,15 @@ function registerCleanup(): void {
   process.once("exit", cleanupOwnedServer);
 }
 
+export function installedRepoRoot(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+}
+
 export function resolveRepoRoot(): string {
   const configuredRoot = process.env.SMITH_REPO_ROOT?.trim();
   if (configuredRoot) return path.resolve(configuredRoot);
 
-  const distDir = path.dirname(fileURLToPath(import.meta.url));
-  const packageRoot = path.resolve(distDir, "..", "..");
+  const packageRoot = installedRepoRoot();
   if (existsSync(path.join(packageRoot, "server"))) return packageRoot;
 
   const currentRoot = path.resolve(process.cwd());
@@ -258,71 +272,74 @@ async function isHealthy(baseUrl: string): Promise<boolean> {
   }
 }
 
-/** Ask the server whether it is still running the code that is on disk.
- *
- * The OpenAPI probe only compares API *shape*, which a bug fix rarely changes,
- * so a long-lived uvicorn kept being reused for hours after the fix it was
- * missing had landed. The server reports this itself: it knows which files it
- * imported and when it started.
- */
-async function stalenessIssue(baseUrl: string): Promise<string | null> {
+type ServerCheck = { issue?: string; note?: string };
+
+// Keep identity and compatibility failures separate from a scheduler outage:
+// chat is still usable in the latter case, but daemon startup cannot succeed.
+function schedulerWarning(reason: unknown): string {
+  switch (reason) {
+    case "dispatch_overdue":
+      return "Scheduled task polling is overdue. Check smith daemon logs.";
+    case "memory_overdue":
+      return "Memory maintenance is overdue. Scheduled task polling is still active.";
+    case "memory_retrying":
+      return "Memory maintenance is retrying after repeated failures. Scheduled task polling is still active.";
+    case "retrying":
+      return "Scheduled task polling failed repeatedly. Smith is retrying.";
+    default:
+      return "Smith scheduler unavailable. Scheduled tasks and memory maintenance are paused.";
+  }
+}
+
+function checkServiceState(status: unknown, scheduler: unknown, managed: boolean, pending: boolean): ServerCheck {
+  if (pending) return status === "starting" ? {} : { issue: "unexpected daemon startup state" };
+  if (status === "starting") return { issue: "daemon is waiting for confirmation; retry shortly" };
+  if (status === "stopping") return { issue: "server is shutting down" };
+  if (status === "degraded") {
+    return { note: schedulerWarning(scheduler) };
+  }
+  if (managed && status !== "ok") return { issue: "unexpected server status" };
+  return {};
+}
+
+async function checkHealthReport(baseUrl: string, expectedNonce?: string, pending = false): Promise<ServerCheck> {
   const timeout = createTimeoutSignal(SERVER_PROBE_TIMEOUT_MS);
   try {
     const response = await fetch(serverEndpoint(baseUrl, "/api/health"), { signal: timeout.signal });
-    if (!response.ok) return `health responded with HTTP ${response.status}`;
-    const payload = (await response.json()) as { stale?: unknown };
-    if (payload.stale === true) return "it is running code older than the working tree; restart it";
-    // A missing flag is not "probably fine": it means the process predates this
-    // field, which is exactly the long-lived server this check exists to catch —
-    // the most stale backend is the least likely to report that it is stale.
-    // The shape probe already demands every operation the shell needs, so
-    // demanding one health field alongside them is the same standard, not a
-    // stricter one.
-    if (typeof payload.stale !== "boolean") return "it is too old to report whether its code is current";
-    return null;
+    if (!response.ok) return { issue: `health responded with HTTP ${response.status}` };
+    const payload = (await response.json()) as {
+      stale?: unknown;
+      nonce?: unknown;
+      status?: unknown;
+      scheduler?: unknown;
+    };
+    if (expectedNonce && payload.nonce !== expectedNonce) return { issue: "server identity changed" };
+    if (payload.stale === true) return { issue: "it is running code older than the working tree; restart it" };
+    if (typeof payload.stale !== "boolean") return { issue: "it is too old to report whether its code is current" };
+    return checkServiceState(payload.status, payload.scheduler, Boolean(expectedNonce), pending);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return `could not read the health report: ${message}`;
+    return { issue: `could not read the health report: ${message}` };
   } finally {
     timeout.dispose();
   }
 }
 
-async function compatibilityIssue(baseUrl: string): Promise<string | null> {
+async function checkCompatibility(baseUrl: string, expectedNonce?: string, pending = false): Promise<ServerCheck> {
   const timeout = createTimeoutSignal(SERVER_PROBE_TIMEOUT_MS);
   try {
     const response = await fetch(serverEndpoint(baseUrl, "/openapi.json"), { signal: timeout.signal });
-    if (!response.ok) return `openapi responded with HTTP ${response.status}`;
-
+    if (!response.ok) return { issue: `openapi responded with HTTP ${response.status}` };
     const payload = (await response.json()) as { paths?: Record<string, unknown> };
-    const missingOperations = findMissingApiOperations(payload.paths ?? {});
-    if (missingOperations.length > 0) return `missing API operations: ${missingOperations.join(", ")}`;
-    return await stalenessIssue(baseUrl);
+    const missing = findMissingApiOperations(payload.paths ?? {});
+    if (missing.length) return { issue: `missing API operations: ${missing.join(", ")}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return `could not inspect OpenAPI schema: ${message}`;
+    return { issue: `could not inspect OpenAPI schema: ${message}` };
   } finally {
     timeout.dispose();
   }
-}
-
-async function inspectExistingServer(
-  target: ServerTarget,
-): Promise<{ healthy: boolean; connection: ServerConnection | null; issue?: string }> {
-  const healthy = await isHealthy(target.baseUrl);
-  if (!healthy) return { healthy: false, connection: null };
-
-  const issue = await compatibilityIssue(target.baseUrl);
-  if (!issue) return { healthy: true, connection: { baseUrl: target.baseUrl, started: false } };
-  if (target.envOverride) throw new Error(`Configured SMITH_SERVER_URL points to an incompatible server: ${issue}`);
-  // The same reason was already computed here; the default path used to drop it
-  // and start a second server with no explanation of why the first was rejected.
-  return { healthy: true, connection: null, issue };
-}
-
-async function isCompatibleServer(baseUrl: string): Promise<boolean> {
-  if (!(await isHealthy(baseUrl))) return false;
-  return !(await compatibilityIssue(baseUrl));
+  return checkHealthReport(baseUrl, expectedNonce, pending);
 }
 
 async function canListenOnPort(port: number): Promise<boolean> {
@@ -334,20 +351,6 @@ async function canListenOnPort(port: number): Promise<boolean> {
       server.close(() => resolve(true));
     });
   });
-}
-
-async function findAvailablePort(startPort: number, maxPort = startPort + 20): Promise<number> {
-  for (let port = startPort; port <= maxPort; port += 1) {
-    if (await canListenOnPort(port)) return port;
-  }
-  throw new Error(`Could not find a free local port between ${startPort} and ${maxPort}.`);
-}
-
-async function launchUrl(target: ServerTarget, existingServerWasHealthy: boolean): Promise<string> {
-  const port = existingServerWasHealthy ? await findAvailablePort(target.preferredPort + 1) : target.preferredPort;
-  const url = new URL(target.baseUrl);
-  url.port = String(port);
-  return url.toString().replace(/\/$/, "");
 }
 
 function launchLocalServer(baseUrl: string): LaunchedServer {
@@ -415,11 +418,7 @@ function withServerDiagnostics(message: string, launch: LaunchedServer): string 
   return tail ? `${message}\n\nServer output:\n${tail}` : message;
 }
 
-async function waitForCompatibleServer(
-  baseUrl: string,
-  launch: LaunchedServer,
-  priorServerWasHealthy: boolean,
-): Promise<ServerConnection> {
+async function waitForCompatibleServer(baseUrl: string, launch: LaunchedServer): Promise<ServerConnection> {
   const startedAt = Date.now();
   for (let attempt = 0; attempt < 40; attempt += 1) {
     if (Date.now() - startedAt >= SERVER_STARTUP_TIMEOUT_MS) break;
@@ -432,7 +431,7 @@ async function waitForCompatibleServer(
     if (spawnError) {
       throw new Error(`Could not launch the local Smith server: ${spawnError.message}`);
     }
-    if (launch.child.exitCode !== null) {
+    if (hasExited(launch.child)) {
       throw new Error(withServerDiagnostics("Local server exited before becoming healthy.", launch));
     }
 
@@ -440,14 +439,9 @@ async function waitForCompatibleServer(
     // AND is compatible.  A foreign server on the same port answers with a
     // different nonce (or none), so we keep waiting for our own child instead.
     const nonce = await healthNonce(baseUrl);
-    if (nonce === launch.nonce && (await isCompatibleServer(baseUrl))) {
-      return {
-        baseUrl,
-        started: true,
-        note: priorServerWasHealthy
-          ? `Found an older Smith server; started an isolated shell server on ${baseUrl}.`
-          : undefined,
-      };
+    if (nonce === launch.nonce) {
+      const { issue, note } = await checkCompatibility(baseUrl, launch.nonce);
+      if (!issue) return { baseUrl, started: true, note };
     }
     await sleep(500);
   }
@@ -456,23 +450,42 @@ async function waitForCompatibleServer(
   throw new Error(withServerDiagnostics("Timed out while starting the local Smith server.", launch));
 }
 
+type DaemonIdentity = () => Promise<string>;
+let attachedDaemon: DaemonIdentity | undefined;
+
+export async function verifyDaemon(nonce: string, pending = false): Promise<void> {
+  if (!/^[a-f0-9]{32}$/.test(nonce)) throw new Error("Missing or invalid Smith daemon identity.");
+  const { issue, note } = await checkCompatibility(DEFAULT_SERVER_URL, nonce, pending);
+  if (note) throw new Error(`${note} Run smith daemon restart when safe.`);
+  if (issue) throw new Error(`Smith daemon not ready: ${issue}. Check smith daemon status or restart when safe.`);
+}
+
+/** Re-read the private owner lock each time: a restart changes the nonce, and
+ * the next compatible server on this port may not be a daemon at all. */
+export async function connectDaemon(identity: DaemonIdentity, attach = false): Promise<ServerConnection> {
+  await verifyDaemon(await identity());
+  if (attach) attachedDaemon = identity;
+  return { baseUrl: DEFAULT_SERVER_URL, started: false };
+}
+
 export async function ensureLocalServer(): Promise<ServerConnection> {
+  if (attachedDaemon) return connectDaemon(attachedDaemon);
   const target = serverTarget();
   assertSafeServerTarget(target);
-  const existing = await inspectExistingServer(target);
-  if (existing.connection) return existing.connection;
-  if (target.envOverride) throw new Error(`Configured SMITH_SERVER_URL is unreachable: ${target.baseUrl}`);
-
-  const baseUrl = await launchUrl(target, existing.healthy);
-  const launch = launchLocalServer(baseUrl);
-  const connection = await waitForCompatibleServer(baseUrl, launch, existing.healthy);
-  if (!existing.issue) return connection;
-  // Say why the server already on the port was not used, instead of silently
-  // starting a second one.
-  return {
-    ...connection,
-    note: connection.note
-      ? `${connection.note} (${existing.issue})`
-      : `Started an isolated shell server on ${baseUrl}; the server already running was incompatible: ${existing.issue}.`,
-  };
+  const { baseUrl, envOverride } = target;
+  if (await isHealthy(baseUrl)) {
+    const { issue, note } = await checkCompatibility(baseUrl);
+    if (!issue) return { baseUrl, started: false, note };
+    if (envOverride) throw new Error(`Configured SMITH_SERVER_URL points to an incompatible server: ${issue}`);
+    // A different port is NOT a different profile. The first server can still
+    // have active runs, even when it predates the data-directory lease.
+    throw new Error(
+      `Local Smith server is incompatible: ${issue}. Close its shell or run smith daemon restart when safe.`,
+    );
+  }
+  if (envOverride) throw new Error(`Configured SMITH_SERVER_URL is unreachable: ${baseUrl}`);
+  if (!(await canListenOnPort(target.preferredPort))) {
+    throw new Error(`Local port ${target.preferredPort} is busy. Check smith daemon status or close its owner.`);
+  }
+  return waitForCompatibleServer(baseUrl, launchLocalServer(baseUrl));
 }

@@ -41,7 +41,7 @@ those introduces. openSmith spends it on the single agent instead:
 
 ## What It Does
 
-- **Interactive terminal** — a single rich Ink shell (`smith` + `smith doctor`) with 24 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and project history with checkpoint previews
+- **Interactive terminal** — a single rich Ink shell (`smith`, `smith daemon`, `smith doctor`) with 24 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and project history with checkpoint previews
 - **Skill-based workflows** — choose an installed skill with `/skill teach TDD 是什么？` or let Smith route an action request. Explicit choices respect the session identity and disabled skills.
 - **Skill chains** — requirements research, TDD development, and code review run as gated pipelines with automatic node-level ReAct fallback
 - **Real tools & OS sandbox** — 20 built-in tools (eager core schemas + lazy long-tail schemas), sandboxed shell (macOS Seatbelt / Linux `bwrap`) with live stdout/stderr streaming, Git, web search, local credential Vault (`{{vault:NAME}}`), and MCP servers (stdio / streamable HTTP), behind permission levels, session taint tracking, and unified token/wall-clock/USD turn budgets
@@ -120,6 +120,76 @@ a model call. The settings editor only writes fields you change.
 smith
 ```
 
+#### Optional local daemon (macOS / Linux)
+
+Plain `smith` reuses a compatible server. With the default address free, it
+starts a temporary backend and stops that child on exit. It never registers a
+login service. To test this checkout after building, use `./shell/bin/smith.js`
+from the repository root in place of a globally installed `smith`.
+
+```bash
+smith daemon          # Start or reuse the daemon, then open the same terminal UI
+smith daemon start    # Backend only, without the UI
+smith daemon status   # Show health, scheduler failure if any, PID and address
+smith daemon logs     # Show recent server output
+smith daemon restart  # Restart after a code or environment change
+smith daemon stop     # Stop the shared daemon until manual start or next enabled login
+smith daemon enable   # Opt in to immediate start, login startup and crash recovery
+smith daemon disable  # Stop the login service and remove its registration
+```
+
+Login startup is **off by default**. Run `smith daemon enable` with the port free
+and a built shell and server environment. Stop any manually started daemon
+first. This installs a per-user [macOS LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+or [Linux systemd user service](https://www.man7.org/linux/man-pages/man5/systemd.service.5.html).
+No administrator privileges are needed. The service uses absolute installation
+paths and the login manager's environment. Store model settings in your Smith
+profile if they are normally available only in the terminal. Enabling unattended
+tasks or memory maintenance can incur provider charges.
+
+`stop` pauses the service and keeps its registration. `start` and `restart`
+respect the system's login setting. Only `enable` opts in or repairs it.
+`status` reports the worker, registration files, login setting and manager
+state separately. If the manager is already retrying, use `stop` to pause it.
+Use `disable` before moving the installation. If that fails, check `status`
+and retry from the original installation and configuration directory.
+
+If a reconnect fails, Smith keeps your draft and pauses requests to the old server.
+After checking the service, press Ctrl+R while disconnected or run
+`/reconnect`. Review interrupted chats in `/runs`. Nothing is resent
+automatically on reconnect.
+
+On lease expiry, the scheduler can retry a reserved job that never entered
+execution. It skips a slot that may have produced external effects. A saved
+result with `delivery_pending: true` needs only a session write. The next poll
+retries that write without calling the model. Make external operations
+idempotent and check their outcome before a manual retry. See the
+[regression report](docs/analysis/2026-12-18-smith-daemon-regression.md).
+
+If `status` reports `degraded`, plain `smith` can still chat. Task polling and
+memory maintenance run independently. For polling, `dispatch_overdue` means no
+poll finished for 3 minutes and `retrying` means three consecutive poll errors.
+For maintenance, `memory_overdue` means no progress for 35 minutes and
+`memory_retrying` means at least three failed batches since the last batch
+fully completed. Pending or deferred work preserves the failure count.
+A dispatch or reply delivery error counts as a failed poll. Check task
+history for individual execution failures.
+If the scheduler exited, inspect `smith daemon logs`
+and run `smith daemon restart` when it is safe to disconnect clients.
+
+The daemon listens only on `127.0.0.1:8140`. If a temporary shell owns that
+port, exit it before starting the daemon. Incompatible servers no longer
+trigger a fallback to a second port. Both modes need exclusive ownership of
+the same data directory. Stop older versions before upgrading. Unset custom
+`SMITH_SERVER_URL` overrides before launching. A newly launched daemon waits
+for the CLI to verify its identity and API before initializing the database
+or recovering interrupted runs. The scheduler waits until initialization succeeds.
+If confirmation fails, the new worker exits. A failed attachment leaves an
+existing instance running. Closing the UI after confirmation
+leaves the scheduler and memory maintenance running. A streaming chat stays
+attached to its terminal. Stopping or restarting disconnects all attached
+clients. See [the startup guide](docs/guide/02-快速上手.md).
+
 ### Continue a project
 
 The welcome screen shows the most recent task for this checkout. Use `/runs`,
@@ -184,7 +254,7 @@ runtime, so its contract is file shape, not Python types.
 | Execution | `engine/` | Agent framework: LLM (Anthropic prompt caching + OpenAI-compatible), ReAct loop (active-turn compaction + read-only batching), pipelines, sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/`bwrap`/doctor + live streaming), observability. No platform knowledge. |
 | Content | `agents/` | Smith's identity seed, pipelines, gates, conditions, sub-agent types, tools, skills, hooks, safety rules. Pure content. |
 | Platform | `server/` | FastAPI app: orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 51 HTTP/SSE endpoints. |
-| Terminal UI | `shell/` | Ink shell (`smith`, `smith doctor`). Dual-channel `/side`, `/runs` task recovery, `/undo` preview and confirmation, steering, live progress, approval cards, auto-starts the backend. |
+| Terminal UI | `shell/` | Ink shell (`smith`, `smith daemon`, `smith doctor`). Dual-channel `/side`, `/runs` task recovery, `/undo` preview and confirmation, steering, live progress, approval cards, auto-starts the backend. |
 
 ---
 
@@ -236,7 +306,7 @@ openSmith/
 │   ├── sandbox/                #   OS isolation (macOS Seatbelt, Linux bwrap), live streaming, preflight, doctor
 │   ├── skill/                  #   Skill discovery, loading, and execution
 │   ├── tool/                   #   Tool registry (eager core + lazy schemas), ledger, FileSnapshot rewind, truncation
-│   ├── tests/                  #   1,501 engine tests + eval/ (26-case deterministic replay eval suite)
+│   ├── tests/                  #   1,533 engine tests + eval/ (26-case deterministic replay eval suite)
 │   └── pyproject.toml
 │
 ├── server/                     # Platform layer — FastAPI (51 HTTP/SSE endpoints, 15 services)
@@ -248,12 +318,12 @@ openSmith/
 │   │   ├── utils/              #     5-field cron parser
 │   │   └── main.py             #     ASGI entry point
 │   ├── docs/
-│   ├── tests/                  #   330 server tests
+│   ├── tests/                  #   517 server tests
 │   └── pyproject.toml
 │
 ├── shell/                      # Terminal UI — Ink / React (24 slash commands)
-│   ├── bin/smith.js            #   CLI entry point (smith, smith doctor)
-│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 339 tests
+│   ├── bin/smith.js            #   CLI entry point (smith, smith daemon, smith doctor)
+│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 354 tests
 │   ├── scripts/                #   Test runner
 │   ├── biome.json              #   Lint and format configuration
 │   └── package.json
@@ -300,10 +370,10 @@ disagree, the code wins.
 ## Development
 
 ```bash
-cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,501)
+cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,533)
 cd engine && uv run python -m tests.eval.run_eval --mode replay          # Replay eval scorecard (26 cases)
-cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (330)
-cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (339)
+cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (517)
+cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (354)
 python3 docs/check-links.py                                              # Documentation link check
 ```
 

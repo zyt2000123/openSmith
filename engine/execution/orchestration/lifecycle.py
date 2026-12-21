@@ -151,12 +151,14 @@ async def _dispatch_memory_maintenance_tick(
     _ensure_memory_lifecycle_hooks(services)
     try:
         from engine.execution.hooks import HookType
+        from engine.memory.maintenance import MEMORY_TICK_TIMEOUT_SECONDS
 
         results = await services.hooks.apply(
             hook_name,
             HookType.PARALLEL,
             args=(memory_dir,),
             include_failures=True,
+            timeout_seconds=MEMORY_TICK_TIMEOUT_SECONDS,
         )
         return all(result is not False for result in results)
     except Exception:

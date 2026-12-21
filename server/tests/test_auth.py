@@ -75,7 +75,7 @@ def test_server_lifespan_materializes_local_auth_token_before_shell_requests(
     async def fake_close_clients() -> None:
         return None
 
-    async def fake_scheduler() -> None:
+    async def fake_scheduler(_progress) -> None:
         await asyncio.sleep(3600)
 
     class FakeTokenStatsService:
@@ -153,7 +153,7 @@ def test_server_lifespan_backfills_token_stats_without_blocking_requests(
     async def fake_close_clients() -> None:
         return None
 
-    async def fake_scheduler() -> None:
+    async def fake_scheduler(_progress) -> None:
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(main, "get_local_token", lambda: "test-token")
@@ -264,7 +264,7 @@ def test_server_lifespan_recovers_interrupted_runs_before_serving_requests(
     async def fake_close_clients() -> None:
         return None
 
-    async def fake_scheduler() -> None:
+    async def fake_scheduler(_progress) -> None:
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(main, "get_local_token", lambda: "test-token")
@@ -428,7 +428,7 @@ def test_server_lifespan_survives_unavailable_run_state_storage(
     async def fake_close_clients() -> None:
         return None
 
-    async def fake_scheduler() -> None:
+    async def fake_scheduler(_progress) -> None:
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(main, "get_local_token", lambda: "test-token")

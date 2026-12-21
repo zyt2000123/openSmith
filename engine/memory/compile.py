@@ -30,6 +30,7 @@ from ._files import (
     interprocess_file_lock,
     contains_injection,
     contains_secret,
+    run_memory_write,
     safe_file_in_dir,
     sanitize_memory_text,
 )
@@ -276,6 +277,17 @@ def _entries_for_view(
             ):
                 selected.append(entry)
     return selected
+
+
+def has_uncompiled_evidence(memory_dir: Path) -> bool:
+    """Check each view's eligible tail, including appends during review."""
+    offsets = {view: _read_offset(memory_dir, view) for view in _OFFSET_FILES}
+    entries = _load_recent(memory_dir, offset=min(offsets.values()))
+    for view, offset in offsets.items():
+        remaining = [entry for entry in entries if entry["_line"] >= offset]
+        if _entries_for_view(remaining, view, scoped=is_project_root(memory_dir.parent)):
+            return True
+    return False
 
 
 _VIEW_COMPILER_SYSTEM_PROMPT = (
@@ -689,7 +701,7 @@ async def compile_context(
             ),
             timeout=_DURABLE_REVIEW_TIMEOUT_SECONDS,
         )
-        await asyncio.to_thread(
+        await run_memory_write(
             _commit_context, memory_dir, target, existing, draft.document,
             draft.rounds, draft.notes,
         )
@@ -738,7 +750,7 @@ async def compile_durable(
 
     out = resolve_view_path(policy, memory_dir.parent, "durable")
     fp_file = memory_dir / ".fp_durable"
-    await asyncio.to_thread(ensure_durable_template, memory_dir)
+    await run_memory_write(ensure_durable_template, memory_dir)
 
     if not entries:
         # Nothing in the unconsumed span can ever become durable memory, so the
@@ -782,7 +794,7 @@ async def compile_durable(
         )
         if not draft.document:
             raise MemoryCompilationError("durable compilation output was empty")
-        await asyncio.to_thread(
+        await run_memory_write(
             _commit_view,
             policy,
             "durable",

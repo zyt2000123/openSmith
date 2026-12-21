@@ -9,6 +9,7 @@ from pathlib import Path
 import aiosqlite
 
 from . import config
+from .paths import AppPaths
 
 _db: aiosqlite.Connection | None = None
 _db_path: Path | None = None
@@ -63,6 +64,21 @@ async def _cached_connection_for(sqlite_path: Path) -> aiosqlite.Connection | No
     return None
 
 
+async def _ensure_base_dirs(paths: AppPaths) -> None:
+    # Cancelling to_thread only cancels its waiter. Join the file copy before
+    # unwinding the caller's initialization and runtime locks, even if shutdown
+    # issues a second cancellation while the thread is still writing.
+    setup = asyncio.create_task(asyncio.to_thread(paths.ensure_base_dirs))
+    try:
+        await asyncio.shield(setup)
+    except asyncio.CancelledError:
+        while not setup.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(setup)
+        setup.result()
+        raise
+
+
 async def get_db() -> aiosqlite.Connection:
     global _db, _db_path
     paths = config.PATHS
@@ -78,7 +94,7 @@ async def get_db() -> aiosqlite.Connection:
         if cached is not None:
             return cached
 
-        await asyncio.to_thread(paths.ensure_base_dirs)
+        await _ensure_base_dirs(paths)
         db = await aiosqlite.connect(str(sqlite_path))
         try:
             db.row_factory = aiosqlite.Row
@@ -94,7 +110,7 @@ async def get_db() -> aiosqlite.Connection:
 
 
 @asynccontextmanager
-async def dedicated_connection() -> AsyncIterator[aiosqlite.Connection]:
+async def dedicated_connection(*, initialized: bool = False) -> AsyncIterator[aiosqlite.Connection]:
     """A private connection to the same database file, closed on exit.
 
     ``get_db`` hands every caller one connection, and aiosqlite runs all of that
@@ -112,7 +128,10 @@ async def dedicated_connection() -> AsyncIterator[aiosqlite.Connection]:
     no-op taking no write lock once the migration has run.)
     """
     paths = config.PATHS
-    await asyncio.to_thread(paths.ensure_base_dirs)
+    # Callers running a short transaction on the already migrated app DB
+    # need not re-sync all bundled skills for each new connection.
+    if not initialized:
+        await _ensure_base_dirs(paths)
     db = await aiosqlite.connect(str(paths.sqlite_path))
     try:
         db.row_factory = aiosqlite.Row
