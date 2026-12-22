@@ -28,6 +28,7 @@ from engine.context import (
     summarize_session,
 )
 from engine.identity import IdentityCatalog, IdentityCatalogError
+from engine.safety.approval_mode import APPROVAL_MODES, ApprovalMode
 from engine.llm.model_config import resolve_llm_config
 from engine.llm.observability import generation_context
 from engine.observability.trace_store import _redact_secrets_in_text
@@ -321,9 +322,11 @@ class SessionService:
             for row in prior_rows[-_HISTORY_LIMIT:]
         ]
 
-    async def _build_runtime(self, agent_id: str, profile_name: str, session_id: str):
+    async def _build_runtime(
+        self, agent_id: str, profile_name: str, session_id: str, *, mode_profile: str | None = None,
+    ):
         session = await self.session_repo.get_owned(session_id, agent_id)
-        model_profile = session.get("model_profile") if session else None
+        model_profile = mode_profile or (session.get("model_profile") if session else None)
         kwargs = {"session_id": session_id}
         if model_profile:
             kwargs["model_profile"] = model_profile
@@ -745,6 +748,8 @@ class SessionService:
             state.session_id,
             user_message["content"],
             skill_name=state.forced_skill,
+            approval_mode=state.approval_mode,
+            mode_profile=state.mode_profile,
             working_dir=state.working_dir,
             _history_override=history,
             _resume_run_id=state.run_id,
@@ -801,6 +806,9 @@ class SessionService:
         working_dir: str | None = None,
         *,
         budget: dict | None = None,
+        approval_mode: ApprovalMode = "default",
+        mode_profile: str | None = None,
+        approved_plan_id: str | None = None,
         _history_override: list[dict] | None = None,
         _resume_run_id: str | None = None,
         _message_id: str | None = None,
@@ -808,6 +816,17 @@ class SessionService:
         _steering_history: tuple[str, ...] = (),
     ) -> AsyncGenerator[dict, None]:
         """Validate the session before an HTTP caller commits to an SSE 200."""
+        if approval_mode not in APPROVAL_MODES or (mode_profile is not None and approval_mode == "default"):
+            raise HTTPException(422, "Invalid approval mode or mode-specific model profile")
+        if approved_plan_id is not None and approval_mode != "default":
+            raise HTTPException(422, "Plan approval always uses normal tool approvals")
+        if approval_mode != "default" or approved_plan_id is not None:
+            session = await self.session_repo.get_owned(session_id, agent_id)
+            if session and session.get("session_kind") == "side":
+                raise HTTPException(409, "Side sessions have a fixed read-only policy")
+            if approved_plan_id and (not session or not await self.session_repo.latest_plan(session_id, approved_plan_id)):
+                raise HTTPException(409, "Review the latest plan before approving it")
+            self._validate_model_profile(mode_profile)
         selected_identity_id = await self._resolve_session_identity(
             agent_id,
             session_id,
@@ -826,6 +845,9 @@ class SessionService:
             skill_name=skill_name,
             working_dir=working_dir,
             budget=budget,
+            approval_mode=approval_mode,
+            mode_profile=mode_profile,
+            approved_plan_id=approved_plan_id,
             _history_override=_history_override,
             _resume_run_id=_resume_run_id,
             _message_id=_message_id,
@@ -845,6 +867,9 @@ class SessionService:
         skill_name: str | None = None,
         working_dir: str | None = None,
         budget: dict | None = None,
+        approval_mode: ApprovalMode = "default",
+        mode_profile: str | None = None,
+        approved_plan_id: str | None = None,
         _history_override: list[dict] | None = None,
         _resume_run_id: str | None = None,
         _message_id: str | None = None,
@@ -875,7 +900,15 @@ class SessionService:
                 if _resume_run_id is None:
                     # Fetch recent history BEFORE saving the new message (avoids duplication)
                     history = await self._recent_history(session_id)
-                    user_message = await self.session_repo.add_message(session_id, "user", content)
+                    if approved_plan_id:
+                        plan = await self.session_repo.latest_plan(session_id, approved_plan_id)
+                        if not plan or not history or history[-1] != {"role": "assistant", "content": plan}:
+                            raise ValueError("The reviewed plan is no longer the latest message")
+                        user_message = await self.session_repo.add_message(
+                            session_id, "user", content, approved_plan_id=approved_plan_id,
+                        )
+                    else:
+                        user_message = await self.session_repo.add_message(session_id, "user", content)
                     message_id = str(user_message["id"])
                 else:
                     if not _message_id or not await self.session_repo.is_current_turn(session_id, _message_id):
@@ -912,7 +945,9 @@ class SessionService:
                                 {"role": "user", "content": f"{_SIDE_SNAPSHOT_PREFIX}{snapshot}"},
                                 *history,
                             ]
-            runtime, services = await self._build_runtime(agent_id, profile_name, session_id)
+            runtime, services = await self._build_runtime(
+                agent_id, profile_name, session_id, **({"mode_profile": mode_profile} if mode_profile else {}),
+            )
             model_name = str(getattr(getattr(services, "llm", None), "model", "") or "")
             budget_limits = None
             if isinstance(budget, dict) and budget:
@@ -924,7 +959,9 @@ class SessionService:
                 )
             async def commit_resumed_reply(text: str) -> None:
                 nonlocal msg
-                msg = await self.session_repo.replace_interrupted_reply(session_id, message_id, text)
+                msg = await self.session_repo.replace_interrupted_reply(
+                    session_id, message_id, text, **({"plan": True} if approval_mode == "plan" else {}),
+                )
 
             request = EngineRequest(
                 message=content,
@@ -939,6 +976,8 @@ class SessionService:
                 steering_history=steering_history,
                 ephemeral=is_side,
                 read_only_tools=is_side,
+                approval_mode=approval_mode,
+                mode_profile=mode_profile,
                 budget=budget_limits,
             )
             if _resume_run_id is None:
@@ -1280,8 +1319,11 @@ class SessionService:
                         # completion without calling the delivery barrier.
                         await asyncio.shield(commit_resumed_reply(reply_text))
                     else:
+                        plan_meta = {}
+                        if approval_mode == "plan" and completed_reply and terminal_status == "completed":
+                            plan_meta = {"kind": "plan", "parent_message_id": message_id}
                         msg = await asyncio.shield(
-                            self.session_repo.add_message(session_id, "assistant", reply_text)
+                            self.session_repo.add_message(session_id, "assistant", reply_text, **plan_meta)
                         )
                 except Exception:
                     logger.exception("failed to persist streamed reply (session=%s)", session_id)

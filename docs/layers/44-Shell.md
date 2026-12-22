@@ -55,7 +55,7 @@
 | `transcript.tsx` | 688 | 会话记录渲染 |
 | `hud.tsx` | 601 | 状态栏与运行进度（含 `TaskBudget` 预算比与 `DroppedActionLedger` 提示） |
 | `input.ts` | 536 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
-| `commands.ts` | 517 | 24 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
+| `commands.ts` | 605 | 25 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
 | `dev-server.ts` | 478 | 后端进程生命周期 |
 | `setup.ts` | 450 | 首次配置向导 |
 | `smith-ui-schema.ts` | 391 | 结构化 UI 的 schema 校验 |
@@ -831,6 +831,10 @@ flowchart TD
 
 六条防的是同一件事的六个侧面：**屏幕上显示的、用户决定的、实际执行的，三者必须是同一个工具调用**。对应的测试在 `approval.test.ts`（7 个）。
 
+#### 模型与审批模式
+
+`/mode plan|auto [profile]` 只在空闲主会话切换。Shell 要求后端声明 `approval_modes`，防止旧版服务静默忽略只读要求。`approval_mode` 与 `mode_profile` 一起传给消息流并绑定到 RunScope。侧聊不继承 Auto。Plan 完整交付后，`/mode approve` 携带 `approved_plan_id` 开启普通审批的下一轮；仓储用单条条件插入校验会话、最近用户轮与最新计划，不能重复执行。详细用法见[快速上手 §4.3.1](../guide/02-快速上手.md)。
+
 ### 7.0.1 会话记录的三条渲染纪律
 
 `transcript-state.ts` 里另有三条注释值得单看。
@@ -1145,7 +1149,7 @@ if (typeof payload.stale !== "boolean") return "it is too old to report whether 
 ```mermaid
 flowchart LR
     A["用户输入"] --> B{"以什么开头"}
-    B -->|"/"| C["斜杠命令面板<br/>24 个固定命令"]
+    B -->|"/"| C["斜杠命令面板<br/>25 个固定命令"]
     B -->|"@"| D["技能提及<br/>skill-mention.ts"]
     B -->|"/skill &lt;name&gt;"| E["显式装载技能"]
     B -->|"其它"| F["普通消息"]
@@ -1200,7 +1204,7 @@ flowchart LR
 | `continuity.test.ts` | 冷启动、项目范围、答复保留和两步撤销 |
 | `input.test.ts` | 按键处理与责任链 |
 | `transcript-state.test.ts` | 会话记录状态机（纯函数，含 `TOOL_OUTPUT_DELTA` / `SUBAGENT_PROGRESS`） |
-| `commands.test.ts` | 24 个面板命令（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
+| `commands.test.ts` | 25 个面板命令（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
 | `transcript.test.tsx` | 渲染与实时输出流 |
 | `store.test.ts` | 状态容器 |
 | `panel-components.test.tsx` | 面板组件 |
@@ -1213,7 +1217,7 @@ flowchart LR
 
 ### 13.0 测试锁住了什么
 
-`shell/src/*.test.ts(x)` 共 44 个测试文件、354 个用例。
+`shell/src/*.test.ts(x)` 共 44 个测试文件、359 个用例。
 
 | 测试文件 | 覆盖重点 |
 |---|---|
@@ -1222,7 +1226,7 @@ flowchart LR
 | `input.test.ts` | 键盘处理器责任链 |
 | `transcript-state.test.ts` | 会话记录状态机（含实时工具输出与子 Agent 进度） |
 | `bridge.test.ts` | 批处理、竞态、双通道状态更新与 `/undo` |
-| `commands.test.ts` | 24 个固定斜杠命令与 `/skill` 解析 |
+| `commands.test.ts` | 25 个固定斜杠命令与 `/skill` 解析 |
 | `panel-components.test.tsx` | 面板渲染 |
 | `transcript.test.tsx` | 会话记录渲染 |
 | `store.test.ts` | 状态容器 |

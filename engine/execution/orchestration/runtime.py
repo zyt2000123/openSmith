@@ -12,6 +12,7 @@ from engine.execution.events import RunObservationFactory
 from engine.execution.task_budget import TaskBudgetLimits
 from engine.identity import IdentityCatalog
 from engine.llm.port import LLMPort
+from engine.safety.approval_mode import APPROVAL_MODES, ApprovalMode
 from engine.safety.tool_guard import ToolGuard
 from engine.skill.registry import SkillRegistry
 from engine.tool.registry import ToolRegistry
@@ -52,6 +53,17 @@ class EngineRequest:
     commit_reply: Callable[[str], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False,
     )
+    approval_mode: ApprovalMode = "default"
+    mode_profile: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.approval_mode not in APPROVAL_MODES:
+            raise ValueError("Invalid approval mode")
+        if self.approval_mode == "plan":
+            object.__setattr__(self, "ephemeral", True)
+            object.__setattr__(self, "read_only_tools", True)
+        if self.read_only_tools and self.approval_mode == "auto":
+            raise ValueError("Read-only sessions cannot use auto mode")
 
 
 @dataclass(frozen=True)

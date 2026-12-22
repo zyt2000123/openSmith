@@ -24,6 +24,7 @@ from engine.execution.routing.task_router import route_task
 from engine.memory.projects import prepare_project_memory, project_memory_dir
 from engine.execution.runtime_control import initial_runtime_control_prompt
 from engine.identity import IdentityCatalog, IdentitySpec, RouteDecision
+from engine.safety.approval_mode import PLAN_GUIDANCE, plan_read
 from engine.safety.eval_guard import EVAL_SENSITIVE_GUIDANCE, detect_eval_sensitive
 from engine.sandbox import (
     SandboxProfileConfig,
@@ -295,10 +296,11 @@ async def prepare_runtime(
     working_dir = Path(requested_working_dir).expanduser().resolve()
     if not working_dir.is_dir():
         raise ValueError(f"working directory does not exist: {working_dir}")
-    pending_route = _route_pending_user_input(request, runtime, catalog, state_dir, working_dir)
+    planning = request.approval_mode == "plan"
+    pending_route = None if planning else _route_pending_user_input(request, runtime, catalog, state_dir, working_dir)
     if pending_route is not None:
         route = pending_route
-    if route.pipeline_id is None:
+    if planning or route.pipeline_id is None:
         route = RouteDecision(react_identity, "direct", None)
     if (
         request.execution_identity_id
@@ -364,7 +366,8 @@ async def prepare_runtime(
     vault_store = VaultStore(runtime.profile_dir.parent / "vault.json")
     services.tool_registry.bind_vault_store(vault_store)
 
-    await _register_mcp_tools(profile_config, runtime, services, vault_store=vault_store)
+    if not planning:
+        await _register_mcp_tools(profile_config, runtime, services, vault_store=vault_store)
 
     unknown_tools = services.tool_registry.set_enabled(
         enabled_tools_from_config(profile_config, services.tool_registry, identity)
@@ -379,7 +382,8 @@ async def prepare_runtime(
         read_only_names = [
             defn.name
             for defn in services.tool_registry.list_tools()
-            if defn.permission_level == "read"
+            if (not planning or plan_read(defn))
+            and defn.permission_level == "read"
             and defn.side_effect == "none"
             and not defn.is_write_tool
             and not defn.hidden
@@ -387,6 +391,7 @@ async def prepare_runtime(
         services.tool_registry.set_enabled(read_only_names)
 
     if services.tool_guard is not None:
+        services.tool_guard.set_approval_mode(request.approval_mode)
         services.tool_guard.bind_definitions(services.tool_registry.definitions())
         services.tool_guard.configure_safety(
             safety_config,
@@ -468,7 +473,7 @@ async def prepare_runtime(
         runtime_ctx,
         working_dir=working_dir,
         memory_text=memory_text,
-        runtime_guidance=identity.prompt,
+        runtime_guidance=f"{identity.prompt}\n\n{PLAN_GUIDANCE}" if planning else identity.prompt,
         eval_guidance=eval_guidance,
         runtime_control=initial_runtime_control_prompt(),
         output_style_path=runtime.agents_dir / "output_style.md",

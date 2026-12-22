@@ -75,6 +75,7 @@ SSH_KEY_NAME_RE: re.Pattern[str] = re.compile(
 # are never delegable to model tools or sandboxed commands.
 RUNTIME_CREDENTIAL_REL_PATHS: tuple[tuple[str, ...], ...] = (
     ("config.yaml",),
+    ("llm-endpoints.yaml",),
     ("config.yml",),
     ("agent", "config.yaml"),
     ("agent", "config.yml"),

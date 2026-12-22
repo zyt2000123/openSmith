@@ -57,6 +57,7 @@ import {
   setupFieldLabel,
   setupFields,
   setupRequirement,
+  trustedOrigin,
 } from "./setup.js";
 import {
   filterSkillMentions,
@@ -171,6 +172,7 @@ function SetupPanel() {
   const index = useS((state) => state.setupIndex);
   const fields = setupFields(flow);
   const activeField = setupFieldAt(index, flow);
+  const origin = trustedOrigin(draft.base_url, config);
 
   return (
     <PanelContainer
@@ -189,6 +191,14 @@ function SetupPanel() {
             )}
           </Text>
         ) : null}
+        {origin ? (
+          <Text color={ACCENT}>
+            {origin.startsWith("http:") ? "Unencrypted HTTP" : "Private HTTPS"} · {sanitizeTerminalText(origin)} · leave
+            API key blank; use smith endpoint add --key
+          </Text>
+        ) : (
+          <Text color={MUTED}>Private model? Run smith endpoint add &lt;origin&gt; in your terminal first.</Text>
+        )}
         {fields.map((field) => (
           <Text key={field} color={field === activeField ? ACCENT : INFO}>
             {field === activeField ? ">" : " "}{" "}
@@ -840,11 +850,18 @@ function SideChannelBanner({
 }
 
 function ShellFooter(props: ShellFooterProps) {
+  const mode = useS((state) => (state.activeChannel === "main" ? state.approvalMode : "default"));
+  const profile = useS((state) => (mode === "default" ? undefined : state.modeProfiles[mode]));
   if (props.mode === "boot") return null;
 
   return (
     <>
       <SideChannelBanner activeChannel={props.activeChannel} backgroundChannel={props.backgroundChannel} />
+      {mode !== "default" ? (
+        <Text color={ACCENT}>
+          {mode === "plan" ? "PLAN · read only" : "AUTO · project edits"} · /mode default to exit
+        </Text>
+      ) : null}
       <FooterStatus compressing={props.compressing} busy={props.busy} statusLine={props.statusLine} />
       <SkillIndicator skill={props.pendingSkill} />
       <QueuePreview items={props.queuedMessages} />
@@ -854,6 +871,7 @@ function ShellFooter(props: ShellFooterProps) {
       <FooterInput {...props} />
       <StatusHud
         model={
+          (profile && sanitizeTerminalText(profile)) ||
           props.selectedModelProfile ||
           sanitizeTerminalText(props.config?.effective?.model || props.config?.model || "-")
         }

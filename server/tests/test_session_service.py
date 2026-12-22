@@ -1769,3 +1769,25 @@ async def test_sse_forwards_budget_update_and_redacted_elision_summary(
         ("sess-1", "user", "hello"),
         ("sess-1", "assistant", "done"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_mode_profile_is_turn_scoped_and_plan_is_read_only(monkeypatch):
+    from app.schemas.session import MessageCreate
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        MessageCreate(content="hi", working_dir=".", approval_mode="anything")
+    service = SessionService(FakeSessionRepo(), FakeAgentProfileRepo())
+    captured = []
+    monkeypatch.setattr(session_service_module, "resolve_llm_config", lambda **kw: {})
+    def build(agent_id, name, **kwargs):
+        return SimpleNamespace(**kwargs), object()
+    async def reply(request, runtime, services):
+        captured.append((request, getattr(runtime, "model_profile", None)))
+        yield SimpleNamespace(type=SimpleNamespace(value="text_delta"), data={"text": "OK"})
+    monkeypatch.setattr(session_service_module, "build_engine_runtime", build)
+    monkeypatch.setattr(session_service_module, "engine_run_stream_with_runtime", _fake_run(reply))
+    for kwargs in ({"approval_mode": "plan", "mode_profile": "planner"}, {"approval_mode": "auto", "mode_profile": "coder"}, {}):
+        _ = [event async for event in stream_prepared_message(service, "smith-id", "sess-1", "hi", **kwargs)]
+    assert [(r.approval_mode, r.read_only_tools, profile) for r, profile in captured] == [
+        ("plan", True, "planner"), ("auto", False, "coder"), ("default", False, None)]

@@ -8,6 +8,7 @@ import { applyToolActivity, cancelRunningToolActivity, createToolActivity, type 
 import type {
   AgentHealth,
   AgentProfile,
+  ApprovalMode,
   ContextElision,
   ContextUsage,
   LlmConfig,
@@ -138,6 +139,8 @@ export type AppState = {
   mcpServers: McpServer[];
   currentSession: Session | null;
   selectedModelProfile: string | null;
+  approvalMode: ApprovalMode;
+  modeProfiles: Partial<Record<"plan" | "auto", string>>;
   transcript: TranscriptEntry[];
   /** Bumped whenever the transcript is replaced wholesale — remounts <Static>. */
   transcriptEpoch: number;
@@ -529,6 +532,8 @@ export function createAppStore(initialHistory: string[] = []) {
     mcpServers: [],
     currentSession: null,
     selectedModelProfile: null,
+    approvalMode: "default",
+    modeProfiles: {},
     transcript: [],
     transcriptEpoch: 0,
     turnCount: 0,
@@ -783,6 +788,8 @@ export function createAppStore(initialHistory: string[] = []) {
           return {
             currentSession: promotedSession,
             activeChannel: "main",
+            approvalMode: "default",
+            modeProfiles: {},
             backgroundChannel: null,
             panel: "chat",
             transcriptEpoch: s.transcriptEpoch + 1,
@@ -793,6 +800,8 @@ export function createAppStore(initialHistory: string[] = []) {
           return {
             ...projectChannelToState({ ...s.backgroundChannel, session: promotedSession }),
             activeChannel: "main",
+            approvalMode: "default",
+            modeProfiles: {},
             backgroundChannel: null,
             panel: "chat",
             transcriptEpoch: s.transcriptEpoch + 1,

@@ -101,6 +101,7 @@ class LLMProviderConfig:
     # engine cannot tell from a relay's model name whether this one does.
     # Each route builds its own client, so this is already per-route.
     thinking: bool = False
+    transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

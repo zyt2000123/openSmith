@@ -427,6 +427,8 @@ def run_stream_with_runtime(
             identity_id=request.execution_identity_id,
             working_dir=request.working_dir,
             forced_skill=request.forced_skill,
+            approval_mode=request.approval_mode,
+            mode_profile=request.mode_profile,
         )
     except (RunStateError, OSError, ValueError):
         logger.warning("failed to initialize run state (run=%s)", run_id, exc_info=True)
@@ -576,6 +578,8 @@ def resume_stream_with_runtime(
             identity_id=request.execution_identity_id or request.identity_id,
             working_dir=request.working_dir,
             forced_skill=request.forced_skill,
+            approval_mode=request.approval_mode,
+            mode_profile=request.mode_profile,
         )
         state_store.validate_resume(run_id, scope=scope)
         ledger = ToolExecutionLedger(runtime.profile_dir, run_id, replay_existing=True)

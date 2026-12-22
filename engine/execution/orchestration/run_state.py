@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from common.paths import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE
 from common.projects import project_root
+from engine.safety.approval_mode import APPROVAL_MODES, ApprovalMode
 from engine.tool.verification import validated_test_result
 from engine.execution.events import EventType, ExecutionEvent
 
@@ -165,6 +166,8 @@ class RunState:
     identity_id: str | None = None
     working_dir: str | None = None
     forced_skill: str | None = None
+    approval_mode: ApprovalMode = "default"
+    mode_profile: str | None = None
     project: str | None = None
     resolved_dir: str | None = None
     test_result: dict | None = None
@@ -279,6 +282,8 @@ class RunState:
             "resolved_dir": self.resolved_dir,
             "test_result": self.test_result,
             "forced_skill": self.forced_skill,
+            "approval_mode": self.approval_mode,
+            "mode_profile": self.mode_profile,
             "status": self.status.value,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -305,6 +310,9 @@ class RunState:
         except (KeyError, TypeError, ValueError) as exc:
             raise RunStateError("Invalid persisted run state") from exc
 
+        approval_mode = data.get("approval_mode", "default")
+        if approval_mode not in APPROVAL_MODES:
+            raise RunStateError("Invalid persisted approval mode")
         event_seq = data.get("event_seq", 0)
         try:
             parsed_event_seq = max(0, int(event_seq))
@@ -337,6 +345,8 @@ class RunState:
             resolved_dir=_bounded_text(data.get("resolved_dir"), limit=4096),
             test_result=validated_test_result(data.get("test_result")),
             forced_skill=_bounded_text(data.get("forced_skill")),
+            approval_mode=approval_mode,
+            mode_profile=_bounded_text(data.get("mode_profile")),
             status=status,
             created_at=str(data.get("created_at") or _now()),
             updated_at=str(data.get("updated_at") or _now()),
@@ -365,6 +375,8 @@ class RunScope:
     identity_id: str | None = None
     working_dir: str | None = None
     forced_skill: str | None = None
+    approval_mode: ApprovalMode = "default"
+    mode_profile: str | None = None
 
     @classmethod
     def create(
@@ -376,6 +388,8 @@ class RunScope:
         identity_id: str | None = None,
         working_dir: str | None = None,
         forced_skill: str | None = None,
+        approval_mode: ApprovalMode = "default",
+        mode_profile: str | None = None,
     ) -> "RunScope":
         return cls(
             agent_id=_bounded_text(agent_id) or "unknown",
@@ -384,6 +398,8 @@ class RunScope:
             identity_id=_bounded_text(identity_id),
             working_dir=_bounded_text(working_dir, limit=1024),
             forced_skill=_bounded_text(forced_skill),
+            approval_mode=approval_mode,
+            mode_profile=_bounded_text(mode_profile),
         )
 
     @classmethod
@@ -395,6 +411,8 @@ class RunScope:
             identity_id=state.identity_id,
             working_dir=state.working_dir,
             forced_skill=state.forced_skill,
+            approval_mode=state.approval_mode,
+            mode_profile=state.mode_profile,
         )
 
     def mismatched_fields(self, state: RunState) -> list[str]:
@@ -408,6 +426,8 @@ class RunScope:
                 "identity_id",
                 "working_dir",
                 "forced_skill",
+                "approval_mode",
+                "mode_profile",
             )
             if getattr(persisted, field_name) != getattr(self, field_name)
         ]
@@ -464,6 +484,8 @@ class RunStateStore:
         identity_id: str | None = None,
         working_dir: str | None = None,
         forced_skill: str | None = None,
+        approval_mode: ApprovalMode = "default",
+        mode_profile: str | None = None,
     ) -> RunState:
         with self._lock:
             path = self._path(run_id)
@@ -477,6 +499,8 @@ class RunStateStore:
                 identity_id=_bounded_text(identity_id),
                 working_dir=_bounded_text(working_dir, limit=1024),
                 forced_skill=_bounded_text(forced_skill),
+                approval_mode=approval_mode,
+                mode_profile=_bounded_text(mode_profile),
             )
             if state.working_dir:
                 try:

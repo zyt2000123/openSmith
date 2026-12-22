@@ -5,6 +5,7 @@ from typing import Any, AsyncGenerator
 from common import config as common_config
 from engine.execution import RunStateStore
 from engine.observability import ObservabilityReader
+from engine.safety.approval_mode import ApprovalMode
 from engine.llm.model_config import SMITH_TEMPLATE_ID
 
 from ..infrastructure.repositories.auto_task_repo import AutoTaskRepo
@@ -194,6 +195,9 @@ class AgentService:
         identity_id: str | None = None,
         working_dir: str | None = None,
         budget: dict | None = None,
+        approval_mode: ApprovalMode = "default",
+        mode_profile: str | None = None,
+        approved_plan_id: str | None = None,
     ) -> AsyncGenerator[dict, None]:
         return await self.session_service.prepare_stream_message(
             await self._profile_id(),
@@ -204,6 +208,9 @@ class AgentService:
             identity_id=identity_id,
             working_dir=working_dir,
             budget=budget,
+            approval_mode=approval_mode,
+            mode_profile=mode_profile,
+            approved_plan_id=approved_plan_id,
         )
 
     async def prepare_resume_run(self, run_id: str, **scope) -> AsyncGenerator[dict, None]:

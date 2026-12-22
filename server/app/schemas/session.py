@@ -1,5 +1,6 @@
 from typing import Literal
 
+from engine.safety.approval_mode import ApprovalMode
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -61,6 +62,9 @@ class MessageCreate(BaseModel):
     identity_id: str | None = None
     working_dir: str = Field(min_length=1)
     budget: BudgetOverride | None = None
+    approval_mode: ApprovalMode = "default"
+    approved_plan_id: str | None = Field(default=None, min_length=1, max_length=128)
+    mode_profile: str | None = Field(default=None, min_length=1, max_length=200)
 
     @field_validator("working_dir")
     @classmethod

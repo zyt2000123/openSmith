@@ -195,12 +195,7 @@ class HTTPAdapterMixin:
         if response.is_success:
             return
         detail = await self._read_error_text(response)
-        logger.debug(
-            "%s error body (HTTP %d): %s",
-            self._error_label,
-            response.status_code,
-            detail[:500] + ("…" if len(detail) > 500 else ""),
-        )
+        # A provider may echo the prompt or authentication headers, even on 4xx.
         context_error = self._context_length_error(response.status_code, detail)
         if context_error is not None:
             raise context_error
@@ -252,7 +247,7 @@ class HTTPAdapterMixin:
                 # provider 那段"哪个字段非法"里。但它不能进异常消息 —— 异常会外泄
                 # 到日志与前端，而错误体常回显请求内容（含 prompt）。见
                 # test_request_failure_does_not_surface_provider_error_body。
-                # 折中：只落 debug 日志，排查时开 debug，默认零暴露。
+                # 仅用于错误分类，不写入日志。
                 await self._raise_for_status(response)
             chunks: list[bytes] = []
             total = 0

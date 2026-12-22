@@ -135,9 +135,11 @@ class OpenAIAdapter(HTTPAdapterMixin):
         self.context_window = config.context_window or DEFAULT_CONTEXT_WINDOW
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
+            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
             timeout=self.timeouts.stream_timeout(),
             trust_env=False,
+            transport=config.transport,
+            follow_redirects=False,
         )
 
     async def complete(self, request: LLMRequest) -> ChatResponse:

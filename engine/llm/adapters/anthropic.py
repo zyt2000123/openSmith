@@ -84,12 +84,14 @@ class AnthropicAdapter(HTTPAdapterMixin):
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             headers={
-                "x-api-key": self.api_key,
+                **({"x-api-key": self.api_key} if self.api_key else {}),
                 "anthropic-version": _ANTHROPIC_VERSION,
                 "content-type": "application/json",
             },
             timeout=self.timeouts.stream_timeout(),
             trust_env=False,
+            transport=config.transport,
+            follow_redirects=False,
         )
 
     async def complete(self, request: LLMRequest) -> ChatResponse:

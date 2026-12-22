@@ -240,3 +240,23 @@ test("effective environment values never enter an editable draft or a model-only
     assert.deepEqual(buildLlmConfigInput({ ...restored, model: "chosen" }, flow, config), { model: "chosen" });
   }
 });
+
+test("only pre-authorized endpoints can skip a key and never patch the cloud secret", () => {
+  const local = draft({ base_url: "http://localhost:9000/v1" });
+  const config: LlmConfig = {
+    configured: false,
+    has_api_key: false,
+    provider: "openai",
+    base_url: "",
+    model: "",
+    routes: {},
+    models: {},
+    timeout_profiles: {},
+    max_output_tokens: null,
+    trusted_origins: ["http://localhost:9000"],
+  };
+  assert.equal(setupRequirement(local, config), null);
+  assert.equal(setupRequirement({ ...local, base_url: "http://localhost:9001/v1" }, config), "API key required.");
+  assert.match(setupRequirement({ ...local, api_key: "mistake" }, config) ?? "", /smith endpoint/);
+  assert.equal(buildLlmConfigInput(local, "initial", config).api_key, undefined);
+});

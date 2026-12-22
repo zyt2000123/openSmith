@@ -161,7 +161,7 @@ function createProvisionalBatcher(emit: (provisionId: string, text: string) => v
 
 type TextBatcher = ReturnType<typeof createTextBatcher>;
 type ProvisionalBatcher = ReturnType<typeof createProvisionalBatcher>;
-type TerminalOutcome = { status: StreamTerminalStatus; reason?: string; replyReplaced?: boolean };
+type TerminalOutcome = { id?: string; status: StreamTerminalStatus; reason?: string; replyReplaced?: boolean };
 
 export function terminalStatusMessage(status: StreamTerminalStatus, reason?: string): string {
   if (status === "incomplete" && reason === "awaiting_user_input") {
@@ -205,10 +205,11 @@ function applyBatchedStreamEvent(
   }
   applyEvent(event);
   if (event.type !== "done") return null;
-  return { status: event.status, reason: event.reason, replyReplaced: event.replyReplaced };
+  return { id: event.id, status: event.status, reason: event.reason, replyReplaced: event.replyReplaced };
 }
 
 export class NodeBridge {
+  private pendingPlan: { sessionId: string; replyId: string } | null = null;
   private undoPreview: { sessionId: string; origin?: string; cwd: string; preview: RewindPreview } | null = null;
   private activeRequests: Record<ChatChannel, AbortController | null> = {
     main: null,
@@ -571,7 +572,9 @@ export class NodeBridge {
           mode: "setup",
           setupIndex: 0,
           inputValue: fieldValue(this.s.setupDraft, setupFieldAt(0, this.s.setupFlow)),
-          statusLine: "Interactive LLM route still needs an API key, base URL, and model.",
+          statusLine: saved.effective?.missing.length
+            ? `Missing or invalid: ${saved.effective.missing.join(", ")}. For private models run smith endpoint add.`
+            : "Interactive LLM route still needs an API key, base URL, and model.",
         });
         return;
       }
@@ -1096,6 +1099,7 @@ export class NodeBridge {
   }
 
   private async loadSession(session: Session): Promise<boolean> {
+    this.pendingPlan = null;
     const { baseUrl } = this.s;
     this.s.set({ inputLocked: true, statusLine: `Loading ${session.id}…` });
     try {
@@ -1109,6 +1113,8 @@ export class NodeBridge {
         pendingApproval: null,
         approvalResolving: false,
         selectedModelProfile: session.model_profile ?? null,
+        approvalMode: "default",
+        modeProfiles: {},
         transcript,
         transcriptEpoch: this.s.transcriptEpoch + 1,
         turnCount: transcript.filter((entry) => entry.kind === "turn").length,
@@ -1204,6 +1210,7 @@ export class NodeBridge {
       const session = await this.sessionForRun(run, run.run_id);
       if (!session) return null;
       if (this.s.currentSession?.id !== session.id && !(await this.loadSession(session))) return null;
+      this.restoreRunMode(run);
       return { session, runId: run.run_id };
     } catch (error) {
       this.s.pushSystemLine(`Could not recover ${runId || "project task"}: ${errorMessage(error)}`, "error");
@@ -1214,7 +1221,23 @@ export class NodeBridge {
     }
   }
 
+  private restoreRunMode(run: RunState): void {
+    this.pendingPlan = null;
+    const mode = run.approval_mode ?? "default";
+    if (mode !== "default") {
+      this.s.set({
+        approvalMode: mode,
+        modeProfiles: { ...this.s.modeProfiles, [mode]: run.mode_profile ?? undefined },
+      });
+    }
+  }
+
   private isResumableRun(run: RunState): boolean {
+    const mode = run.approval_mode ?? "default";
+    if (mode !== this.s.approvalMode) {
+      this.s.set({ statusLine: `Before resuming, switch explicitly with /mode ${sanitizeTerminalText(mode)}.` });
+      return false;
+    }
     if (run.resume_blocked) {
       this.s.set({ statusLine: run.resume_blocked });
       return false;
@@ -1354,7 +1377,37 @@ export class NodeBridge {
     }
   }
 
-  async sendMessage(text: string, skillName?: string, targetChannel?: ChatChannel): Promise<boolean> {
+  async approvePlan(): Promise<void> {
+    const plan = this.pendingPlan;
+    if (
+      !plan ||
+      this.s.approvalMode !== "plan" ||
+      this.s.activeChannel !== "main" ||
+      this.s.currentSession?.id !== plan.sessionId ||
+      this.activeRequests.main ||
+      this.s.inputLocked ||
+      this.s.compressing ||
+      this.s.queuedMessages.length ||
+      this.s.pendingApproval
+    ) {
+      this.s.set({ statusLine: "No current, completed plan to approve in this session." });
+      return;
+    }
+    this.s.set({ approvalMode: "default" });
+    await this.sendMessage(
+      "I approve the preceding plan. Implement it with normal tool approvals.",
+      undefined,
+      "main",
+      plan.replyId,
+    );
+  }
+
+  async sendMessage(
+    text: string,
+    skillName?: string,
+    targetChannel?: ChatChannel,
+    approvedPlanId?: string,
+  ): Promise<boolean> {
     const channel: ChatChannel = targetChannel ?? this.s.activeChannel;
     const channelState = this.s.getChannelState(channel);
     if (this.s.inputLocked || channelState?.compressing) {
@@ -1365,6 +1418,7 @@ export class NodeBridge {
 
     const ready = this.getReadySession(channel);
     if (!ready) return false;
+    if (channel === "main") this.pendingPlan = null;
 
     const controller = this.startRequest(channel);
     try {
@@ -1377,7 +1431,7 @@ export class NodeBridge {
         channel,
       );
       if (controller.signal.aborted) return true;
-      await this.streamResponse(ready.baseUrl, session, text, skillName, controller.signal, channel);
+      await this.streamResponse(ready.baseUrl, session, text, skillName, controller.signal, channel, approvedPlanId);
       if (controller.signal.aborted) return true;
       this.s.closeTurnForChannel(channel);
       if (channel === "main") {
@@ -1495,9 +1549,16 @@ export class NodeBridge {
     skillName: string | undefined,
     signal: AbortSignal,
     channel: ChatChannel = this.s.activeChannel,
+    approvedPlanId?: string,
   ): Promise<void> {
+    const mode = channel === "main" ? this.s.approvalMode : "default";
+    if (mode !== "default" && !this.s.config?.approval_modes?.includes(mode)) {
+      throw new Error("Backend does not support the selected mode. Reconnect before sending.");
+    }
     const terminalStatus = await this.consumeStream(
       streamMessage(baseUrl, session.id, text, {
+        approvedPlanId,
+        ...(mode !== "default" ? { approvalMode: mode, modeProfile: this.s.modeProfiles[mode] } : {}),
         skillName,
         workingDir: projectCwd(),
         signal,
@@ -1506,6 +1567,18 @@ export class NodeBridge {
       channel,
     );
     this.reportTerminalStatus(terminalStatus, signal, channel);
+    if (mode === "plan") this.offerPlanApproval(session.id, terminalStatus, signal);
+  }
+
+  private offerPlanApproval(sessionId: string, terminal: TerminalOutcome | null, signal: AbortSignal): void {
+    if (terminal?.status === "completed" && terminal.id && !signal.aborted && terminal.replyReplaced !== false) {
+      this.pendingPlan = { sessionId, replyId: terminal.id };
+      if (this.s.activeChannel === "main") {
+        this.s.set({
+          statusLine: "Review the plan. /mode approve executes with the session model and normal approvals.",
+        });
+      }
+    }
   }
 
   private async streamResumedRun(
@@ -1549,6 +1622,7 @@ export class NodeBridge {
       }
     }
     this.reportTerminalStatus(terminal, signal, "main");
+    if (this.s.approvalMode === "plan") this.offerPlanApproval(sessionId, terminal, signal);
   }
 
   private async *resetTranscriptWhenResumeStarts(

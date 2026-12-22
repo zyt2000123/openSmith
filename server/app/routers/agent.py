@@ -196,6 +196,9 @@ async def stream_message(
         skill_name=body.skill_name,
         identity_id=body.identity_id,
         working_dir=body.working_dir,
+        approval_mode=body.approval_mode,
+        mode_profile=body.mode_profile,
+        approved_plan_id=body.approved_plan_id,
         budget=body.budget.model_dump(exclude_none=True) if body.budget is not None else None,
     )
     # ping keeps idle SSE connections (long LLM thinking turns) alive through

@@ -9,6 +9,11 @@ if (process.argv[2] === "doctor") {
   process.exit(exitCode);
 }
 
+if (process.argv[2] === "endpoint") {
+  const { runEndpointCli } = await import("../dist/endpoint.js");
+  process.exit(runEndpointCli(process.argv.slice(3)));
+}
+
 if (process.argv[2] === "daemon") {
   const { runDaemonCli } = await import("../dist/daemon.js");
   const result = await runDaemonCli(process.argv.slice(3));

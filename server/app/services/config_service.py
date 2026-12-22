@@ -18,9 +18,11 @@ from engine.llm.config_fields import (
     ROUTE_FIELDS,
     ROUTE_STRING_FIELDS,
 )
+from engine.llm.endpoints import TRUST_FILE, EndpointTransport, endpoint_for, parse_url, trusted_endpoints
+from engine.safety.approval_mode import APPROVAL_MODES
 from engine.llm.factory import normalize_provider_name
 from engine.llm.model_config import (
-    LLMUsage, interactive_settings, normalize_legacy_llm_config, validate_llm_base_url,
+    LLMUsage, interactive_settings, normalize_legacy_llm_config, preview_llm_settings, validate_llm_base_url,
 )
 from engine.llm.contracts import UnsupportedProviderError
 
@@ -93,7 +95,12 @@ class ConfigService:
             if field == "provider":
                 self._validate_provider(value, f"{label}.{field}")
             if field == "base_url":
-                self._validate_base_url(value, f"{label}.{field}")
+                # Read safely even after revocation. Do not require DNS or a
+                # live grant to display and replace a previously saved URL.
+                try:
+                    parse_url(value)
+                except YamlConfigError as exc:
+                    self._invalid(f"{label}.{field}: {exc}")
 
     def _validate_provider(self, value: object, label: str) -> None:
         try:
@@ -102,9 +109,10 @@ class ConfigService:
             self._invalid(f"{label}: {exc}")
 
     def _validate_base_url(self, value: object, label: str) -> None:
-        """Restrict credential-bearing provider calls to public HTTPS endpoints."""
+        """Never accept trust grants from a settings patch."""
         try:
-            validate_llm_base_url(value)
+            rule = endpoint_for(value, self._resolved_config_path().parent / TRUST_FILE)
+            validate_llm_base_url(value, rule)
         except YamlConfigError as exc:
             self._invalid(f"{label}: {exc}")
 
@@ -255,6 +263,8 @@ class ConfigService:
             # The top-level editable values continue to belong to the platform
             # YAML. A read-only projection describes the actual runtime.
             "configured": status["configured"],
+            "approval_modes": list(APPROVAL_MODES),
+            "trusted_origins": sorted(trusted_endpoints(self._resolved_config_path().parent / TRUST_FILE)),
             "effective": status,
             "has_api_key": bool(llm.get("api_key")),
             "vendor": self._string_or_empty(llm.get("vendor")),
@@ -273,23 +283,30 @@ class ConfigService:
 
     async def list_relay_models(self) -> dict[str, list[str]]:
         """Discover OpenAI-compatible model IDs without exposing relay credentials."""
-        self._load_config()  # same persisted-field validation as the settings UI
+        await asyncio.to_thread(self._load_config)  # same validation as the settings UI
         selected, status = self._interactive_settings()
         if status["provider"] != "openai":
             self._invalid("Model discovery is available only for OpenAI-compatible protocols")
         api_key = self._string_or_empty(selected.get("api_key")).strip()
         base_url = self._string_or_empty(selected.get("base_url")).strip().rstrip("/")
-        if not api_key or not base_url:
+        rule = selected.get("_endpoint")
+        if (not api_key and rule is None) or not base_url:
             self._invalid("interactive LLM route needs an API key and base URL to list relay models")
         # validate_llm_base_url performs a blocking DNS lookup; run it on a worker
         # thread so a slow/unresolvable host never stalls the event loop.
-        await asyncio.to_thread(self._validate_base_url, base_url, "llm.routes.interactive.base_url")
+        try:
+            await asyncio.to_thread(validate_llm_base_url, base_url, rule)
+            transport = EndpointTransport(base_url, rule)
+        except YamlConfigError as exc:
+            self._invalid(f"llm.routes.interactive.base_url: {exc}")
 
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=5.0, follow_redirects=False, trust_env=False, transport=transport,
+            ) as client:
                 async with client.stream(
                     "GET", f"{base_url}/models",
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
                 ) as response:
                     response.raise_for_status()
                     content_length = response.headers.get("content-length")
@@ -510,6 +527,32 @@ class ConfigService:
         if not routes:
             llm.pop("routes")
 
+    def _check_private_keys(self, llm: dict[str, Any], updates: Mapping[str, Any]) -> None:
+        # Private secrets belong only in the local trust file. Reject mistakes
+        # before saving a private token where a future cloud relay could inherit it.
+        path = self._resolved_config_path()
+        rules = trusted_endpoints(path.parent / TRUST_FILE)
+        if not rules:
+            return
+        merged = preview_llm_settings(path, llm)
+
+        def check(url: object, patch: Mapping[str, Any]) -> None:
+            if url and str(patch.get("api_key") or "").strip() and parse_url(url)[1] in rules:
+                self._invalid("Set private keys with smith endpoint add --key, not the cloud API key field")
+
+        base = merged.get("base_url")
+        check(base, updates)
+        for section in ("routes", "models"):
+            fallback = base
+            if section == "models":
+                routes = self._mapping(merged.get("routes"), "llm.routes")
+                fallback = self._mapping(routes.get("interactive"), "llm.routes.interactive").get("base_url", base)
+            for name, patch in (updates.get(section) or {}).items():
+                if patch:
+                    entries = self._mapping(merged.get(section), f"llm.{section}")
+                    target = self._mapping(entries.get(name), f"llm.{section}.{name}")
+                    check(target.get("base_url", fallback), patch)
+
     def set_llm_config(self, *, updates: Mapping[str, Any]) -> dict[str, Any]:
         cfg = self._load_config()
         llm = cfg.setdefault("llm", {})
@@ -548,6 +591,7 @@ class ConfigService:
             self._align_interactive_model(llm, updates)
 
         try:
+            self._check_private_keys(llm, updates)
             save_yaml(self._resolved_config_path(), cfg)
         except YamlConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

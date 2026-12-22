@@ -25,7 +25,7 @@ function skill(name: string) {
 test("slash filtering exposes one resume command", () => {
   const items = filterSlash(buildSlashItems(), "/");
 
-  assert.equal(items.length, 24);
+  assert.equal(items.length, 25);
   assert.equal(
     items.some((item) => item.command === "/undo"),
     true,
@@ -443,4 +443,62 @@ test("config advanced opens the full routing form at its first field", async () 
   assert.equal(state.setupFlow, "advanced");
   assert.equal(state.setupIndex, 0);
   assert.equal(state.inputValue, "Relay Co");
+});
+
+test("mode requires server support, isolates named profiles and resets on new session", async () => {
+  const store = createAppStore();
+  const run = (line: string) =>
+    runShellCommand(line, { bridge: {} as NodeBridge, exit: () => {}, getState: store.getState });
+  await run("/mode plan");
+  assert.equal(store.getState().approvalMode, "default");
+  store.getState().set({
+    config: {
+      configured: true,
+      provider: "openai",
+      model: "primary",
+      base_url: "",
+      has_api_key: true,
+      approval_modes: ["default", "auto", "plan"],
+      routes: {},
+      models: { planner: { has_api_key: false }, coder: { has_api_key: false } },
+      timeout_profiles: {},
+      max_output_tokens: null,
+    },
+  });
+  await run("/mode plan planner");
+  assert.equal(store.getState().approvalMode, "plan");
+  await run("/mode auto missing");
+  assert.equal(store.getState().approvalMode, "plan");
+  await run("/mode auto coder");
+  assert.equal(store.getState().approvalMode, "auto");
+  await run("/mode plan");
+  assert.deepEqual(store.getState().modeProfiles, { plan: "planner", auto: "coder" });
+  store.getState().startFreshSession();
+  assert.equal(store.getState().approvalMode, "default");
+});
+
+test("closing side chat preserves Plan and /mode approve calls the explicit bridge operation", async () => {
+  const store = createAppStore();
+  store.getState().set({ approvalMode: "plan", modeProfiles: { plan: "planner" } });
+  store.getState().switchChannel("side");
+  store.getState().closeSideChannel();
+  assert.equal(store.getState().approvalMode, "plan");
+  let approvals = 0;
+  await runShellCommand("/mode approve", {
+    bridge: {
+      approvePlan: async () => {
+        approvals++;
+      },
+    } as unknown as NodeBridge,
+    exit: () => {},
+    getState: store.getState,
+  });
+  assert.equal(approvals, 1);
+});
+
+test("typing /model still selects model discovery, not the new /mode command", () => {
+  for (const name of ["/mode", "/model"]) {
+    const items = filterSlash(buildSlashItems(), name);
+    assert.equal(selectedSlashItem(name, true, items, 0), null);
+  }
 });

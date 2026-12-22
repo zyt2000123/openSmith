@@ -30,6 +30,8 @@ const HELP_TEXT = [
   "- `/clear` — delete the current session and start fresh",
   "- `/compress` — summarize and persist the active session context",
   "- `/undo [list|<run-id>]` — preview changes, then use `/undo apply` to confirm",
+  "- `/mode approve` — implement the latest reviewed plan with the session model and normal approvals",
+  "- `/mode plan|auto [profile]` — read-only planning or limited automatic edits; `/mode default` restores approvals",
   "- `/model` — discover relay models and configure the primary or review model",
   "- `/config [advanced]` — edit essential or routed LLM config",
   "- `/sessions` — recent sessions",
@@ -95,6 +97,13 @@ export function buildSlashItems(): SlashItem[] {
       title: "/undo",
       command: "/undo",
       description: "Preview a checkpoint. Use /undo apply to confirm.",
+      category: "Commands",
+    },
+    {
+      id: "mode",
+      title: "/mode",
+      command: "/mode",
+      description: "plan | auto [profile] | default — choose approvals and model.",
       category: "Commands",
     },
     {
@@ -226,7 +235,11 @@ export function filterSlash(items: SlashItem[], input: string): SlashItem[] {
 
   const query = input.slice(1).trim().toLowerCase();
   if (!query) return items;
-  return items.filter((item) => `${item.command} ${item.title} ${item.description}`.toLowerCase().includes(query));
+  const matches = items.filter((item) =>
+    `${item.command} ${item.title} ${item.description}`.toLowerCase().includes(query),
+  );
+  // A description (e.g. /mode's "model") must not shadow an exact command.
+  return matches.sort((a, b) => Number(b.command === input) - Number(a.command === input));
 }
 
 /** Return the highlighted slash entry only while the composer still contains a partial command. */
@@ -336,7 +349,54 @@ async function resumeSession(args: string[], context: CommandContext): Promise<v
   if (session) await context.bridge.resumeSession(session);
 }
 
+function modeChangeBlocked(state: AppStore): boolean {
+  return (
+    state.activeChannel !== "main" ||
+    state.busy ||
+    state.inputLocked ||
+    state.queuedMessages.length > 0 ||
+    Boolean(state.pendingApproval)
+  );
+}
+
+function selectApprovalMode([mode, profile, ...rest]: string[], context: CommandContext): Promise<void> | void {
+  if (mode === "approve" && !profile) return context.bridge.approvePlan();
+  const state = context.getState();
+  if (modeChangeBlocked(state)) {
+    state.set({ statusLine: "Change approvals only in an idle main session with an empty queue." });
+    return;
+  }
+  if (rest.length || (mode !== "default" && mode !== "plan" && mode !== "auto") || (mode === "default" && profile)) {
+    state.set({
+      statusLine: `Current: ${state.approvalMode}. Usage: /mode plan|auto [profile|default] or /mode default`,
+    });
+    return;
+  }
+  if (mode === "default") {
+    state.set({ approvalMode: mode, statusLine: "Default approvals and session model restored." });
+    return;
+  }
+  if (!state.config?.approval_modes?.includes(mode)) {
+    state.set({ statusLine: "This backend does not support approval modes. Upgrade and /reconnect." });
+    return;
+  }
+  const modeProfiles = { ...state.modeProfiles };
+  if (profile === "default") delete modeProfiles[mode];
+  else if (profile) modeProfiles[mode] = profile;
+  const selected = modeProfiles[mode];
+  if (selected && !Object.hasOwn(state.config.models, selected)) {
+    state.set({ statusLine: "Unknown model profile. Use /model add <model-id> <profile>." });
+    return;
+  }
+  const note =
+    mode === "plan"
+      ? "Plan · read only. Review, then /mode approve to execute with normal approvals."
+      : "Auto · ordinary project edits only. Sensitive actions still require approval.";
+  state.set({ approvalMode: mode, modeProfiles, statusLine: `${note} Model: ${selected || "session default"}.` });
+}
+
 const COMMAND_HANDLERS: Record<string, CommandHandler> = {
+  "/mode": selectApprovalMode,
   // process.exit 由 index.tsx 的 waitUntilExit() 在 Ink 卸载后统一触发
   "/exit": (_args, context) => context.exit(),
   "/new": async (_args, context) => {

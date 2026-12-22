@@ -39,6 +39,7 @@ from engine.safety.approval import (
     _redact_secret_text,
     current_approval_context,
 )
+from engine.safety.approval_mode import APPROVAL_MODES, ApprovalMode, ordinary_edit, plan_read
 from engine.safety.risk import RiskTier, risk_for_approval
 from engine.safety.rules import (
     BucketKey,
@@ -795,6 +796,12 @@ class ToolGuard:
             self._safety_config.repeat_guard
         )
         self._subagent_mode: bool = False
+        self._approval_mode: ApprovalMode = "default"
+
+    def set_approval_mode(self, mode: ApprovalMode) -> None:
+        if mode not in APPROVAL_MODES:
+            raise ValueError("Invalid approval mode")
+        self._approval_mode = mode
 
     def set_sandbox_degraded(self, degraded: bool) -> None:
         """Mark whether the bound sandbox is running in degraded host fallback mode."""
@@ -1245,6 +1252,13 @@ class ToolGuard:
                 )
 
         # ── L0: Non-bypassable hard floor ──
+        if self._approval_mode == "plan" and not plan_read(definition):
+            result = GuardResult(
+                allowed=False, level=level, reason="Plan mode permits only local read-only tools",
+                rule_id="plan-read-only", risk=RiskTier.HIGH,
+            )
+            record(result)
+            return result
         if is_opaque and _command_mentions_runtime_credential(
             str(tool_call.arguments.get("command") or "")
         ):
@@ -1488,6 +1502,15 @@ class ToolGuard:
                     approval_scope=approval_scope,
                     risk=risk,
                 )
+
+        # Only relax the default policy, never a declarative ask or an earlier
+        # guard decision. The registry rechecks this at execution, without a
+        # synthetic approval, session whitelist entry, or extra capability.
+        if (self._approval_mode == "auto" and not self._subagent_mode
+                and candidate.allowed and candidate.approval_required and candidate.risk == RiskTier.ELEVATED
+                and not (is_tainted or vault_keys or egress_target or matched_rule or dangerous_hit or file_result)
+                and ordinary_edit(tool_call, definition, self.file_guard._working_dir)):
+            candidate = GuardResult(allowed=True, level=level, rule_id="auto-workspace-edit", risk=RiskTier.ELEVATED)
 
         # ── L7: Repeat sensitive call guard (cannot be bypassed by allow/whitelist) ──
         bucket_info = self._classify_call_bucket(

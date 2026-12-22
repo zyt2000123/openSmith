@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from engine.safety.approval_mode import ApprovalMode
 from pydantic import BaseModel, Field, StrictBool
 
 
@@ -15,6 +16,8 @@ class RunStateOut(BaseModel):
     agent_id: str
     session_id: str | None = None
     identity_id: str | None = None
+    approval_mode: ApprovalMode = "default"
+    mode_profile: str | None = None
     status: str
     created_at: str
     updated_at: str

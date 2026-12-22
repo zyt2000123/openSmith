@@ -51,7 +51,11 @@ export type LlmModelProfile = {
 
 export type LlmTimeoutProfile = Partial<Record<LlmTimeoutField, number>>;
 
+export type ApprovalMode = "default" | "plan" | "auto";
+
 export type LlmConfig = {
+  approval_modes?: ApprovalMode[];
+  trusted_origins?: string[];
   configured: boolean;
   /** Read only. Never copy these merged values to the settings draft. */
   effective?: {
@@ -231,6 +235,8 @@ export type RunChanges = {
 };
 
 export type RunState = {
+  approval_mode?: ApprovalMode;
+  mode_profile?: string | null;
   resume_blocked?: string | null;
   run_id: string;
   agent_id: string;
@@ -972,6 +978,9 @@ type StreamOptions = {
 };
 
 type StreamMessageOptions = StreamOptions & {
+  approvalMode?: ApprovalMode;
+  approvedPlanId?: string;
+  modeProfile?: string;
   context?: string;
   skillName?: string;
   workingDir?: string;
@@ -1525,6 +1534,9 @@ export async function* streamMessage(
       content,
       context: options.context,
       skill_name: options.skillName,
+      approval_mode: options.approvalMode,
+      approved_plan_id: options.approvedPlanId,
+      mode_profile: options.modeProfile,
       working_dir: options.workingDir,
     },
     options,

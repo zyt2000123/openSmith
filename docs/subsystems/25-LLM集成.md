@@ -121,63 +121,19 @@ normalized.pop("vendor", None)
 
 只有两个字段用了非默认值：`api_key`（`secret`）、`vendor`（`route_scoped=False` + `engine_projected=False`）、`timeout_profile`（`engine_projected=False`）。
 
-### 2.2.1 `base_url` 的六道校验
+### 2.2.1 `base_url` 的信任边界
 
-`validate_llm_base_url()` 的 docstring 一句话说清了它为什么存在：
+`engine/llm/endpoints.py` 定义模型专用的端点策略。不同于模型提出的任意联网请求，模型服务地址由操作者授权。使用流程见[快速上手 §3.4](../guide/02-快速上手.md)。
 
-> Validate the **credential-bearing** endpoint used by every LLM entry path.
-
-这个 URL 会**带着 API key** 被请求。填错或被篡改，等于把凭据送给一个任意地址——这是标准的 SSRF 风险，而且这里泄漏的是最敏感的东西。
-
-六道检查按顺序：
-
-```mermaid
-flowchart TD
-    A["base_url"] --> B{"非空字符串"}
-    B -->|"否"| X1["✗ must be a non-empty string"]
-    B -->|"是"| C{"scheme == https<br/>且有 hostname"}
-    C -->|"否"| X2["✗ must be an HTTPS URL<br/>with a hostname"]
-    C -->|"是"| D{"无 userinfo / query / fragment"}
-    D -->|"有"| X3["✗ must not contain credentials,<br/>a query, or a fragment"]
-    D -->|"无"| E{"hostname 是 localhost<br/>或 *.localhost"}
-    E -->|"是"| X4["✗ must not target a<br/>private or local IP"]
-    E -->|"否"| F["DNS 解析"]
-    F -->|"解析失败"| OK1["✓ 放行<br/>留给请求路径报传输错误"]
-    F -->|"解析成功"| G{"所有地址都是<br/>公网地址吗"}
-    G -->|"否"| X5["✗ must not target a<br/>private or local IP"]
-    G -->|"是"| OK2["✓ 放行"]
-
-    style X4 fill:#ffcdd2
-    style X5 fill:#ffcdd2
-```
-
-几个细节值得单看：
-
-| 检查 | 防的是 |
+| 阶段 | 规则 |
 |---|---|
-| 必须 `https` | 明文 HTTP 会让 API key 在链路上可见 |
-| 不能有 userinfo | `https://user:pass@host/` 形式会把凭据写进配置文件和日志 |
-| 不能有 query / fragment | 同上，query 里常被塞 token；也避免 base_url 拼接路径时产生歧义 |
-| 排除 `localhost` / `*.localhost` | 这两个不一定走 DNS，要单独挡 |
-| **解析出的每个地址都必须 `is_global`** | 防止 DNS 指向 `127.0.0.1`、`10.x`、`169.254.169.254`（云元数据服务） |
+| 本机授权 | 仅 `smith endpoint add` 交互或操作者的私有文件可建立信任。`llm-endpoints.yaml` 与可合并的配置分离，拒绝符号链接、硬链接、非用户所有或组/其他人可访问的文件。`common/sensitive_rules.py` 将它列为不可委托的运行时凭据。 |
+| 离线检查 | `interactive_settings` 不联网。解析协议、主机和端口，禁止 userinfo、query、fragment、歧义主机及无效端口。允许查看和修正已撤权的旧设置。 |
+| 选择凭据 | `_select_route` 在应用环境、配置、路由、命名档案后，按最终 origin 精确匹配。内网只使用匹配条目的独立密钥；无密钥时不发 `Authorization` / `x-api-key`。`/api/config/llm` 返回已授权 origin，不返回授权密钥，也不接受授权写入。 |
+| 保存与创建客户端 | `validate_llm_base_url` 默认要求公网 HTTPS。公网域名暂时解析失败可保存，实际出站仍须通过校验。内网授权只允许回环、RFC1918 和 IPv6 ULA，HTTP 还需 `allow_http: true`。排除链路本地、云元数据特殊地址、组播、未指定地址和映射地址等。非 localhost 的私有域名需要固定批准的地址列表。 |
+| 实际出站 | 模型发现与两种协议的推理使用同一 `EndpointTransport`。每次请求检查原始 origin、授权变化和全部 DNS 结果，任一越界即整体拒绝。连接使用本次已验证的数字 IP，保留原始 Host 和 TLS SNI，每个客户端只服务一个 origin。不跟随跳转、不使用环境代理。自定义 CA 仅用于指定端点，不关闭证书链或主机名验证。 |
 
-最后一条是核心。`ipaddress.ip_address(...).is_global` 一次性排除了私有网段、回环、链路本地、保留地址——比手写网段列表可靠得多。检查的是**所有**解析结果（`getaddrinfo` 可能返回多个），任何一个不是公网就拒绝。
-
-`hostname.rstrip(".")` 处理的是 FQDN 的尾点（`example.com.` 和 `example.com` 等价），不处理会让 `localhost.` 绕过上面那条字符串检查。
-
-**解析失败为什么放行？**
-
-```python
-except socket.gaierror:
-    # Leave unresolved public hostnames to the request path, which can
-    # report a useful transport error. Any address that does resolve must
-    # be public before credentials can be sent to it.
-    return base_url
-```
-
-DNS 暂时不可用、或者主机名确实不存在——这时拒绝会让一个"网络还没连上"的场景表现为"配置非法"，用户会去改配置而不是查网络。放行之后请求路径会给出准确的传输错误。
-
-安全性上这不是缺口：解析不了的地址也连不上，凭据发不出去。**注释里那句 "Any address that does resolve must be public" 划的就是这条界**——能解析的必须是公网，解析不了的交给下一层。
+`/mode plan [profile]` 与 `/mode auto [profile]` 在交互路由上临时选择已有命名档案，不为模型增加网络权限。Plan 和 Auto 的工具权限由 `engine/safety/approval_mode.py` 与 `ToolGuard` 执行，不由推理服务决定。已发送请求不因撤权被追回，HTTP 也不具备 TLS 的防窃听和身份认证能力。
 
 ### 2.2.2 配置缓存按文件指纹
 
@@ -1289,7 +1245,7 @@ flowchart TD
 
 三条路径、三个测试、同一条约束。加上 `api_key_hidden_from_config_repr`（配置对象的 `repr` 不能暴露 key），构成这一层的四道泄漏防线。
 
-`build_llm_client_rejects_insecure_or_private_endpoints` 则守着 §2.2.1 的 SSRF 校验——它是唯一能在**凭据发出之前**拦住错误端点的地方。
+`build_llm_client_rejects_insecure_or_private_endpoints` 则守着 §2.2.1 的 SSRF 校验——`test_private_endpoints.py` 进一步覆盖 DNS、撤权以及实际出站边界。
 
 ### 18.2 重试的边界：内容一旦开始就不再重试
 

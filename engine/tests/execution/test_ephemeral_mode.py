@@ -137,3 +137,22 @@ async def test_ephemeral_run_skips_runtime_learning_persistence(tmp_path: Path):
     assert stream.status == "completed"
     assert any(ev.data.get("text") == "ephemeral answer" for ev in events)
     assert not recent_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_plan_skips_mcp_and_pipeline_and_only_exposes_local_reads(tmp_path, monkeypatch):
+    profile, work, agents = _setup_profile(tmp_path)
+    services = RuntimeServices(llm=_StaticLLM(), tool_registry=ToolRegistry(), skill_registry=SkillRegistry(),
+                               tool_guard=ToolGuard(tmp_path / "rules.json"))
+    runtime = RuntimeContext("smith", "Smith", profile, agents, session_id="plan-test")
+    async def unexpected(*args, **kwargs):
+        pytest.fail("plan must not start MCP")
+    monkeypatch.setattr("engine.execution.orchestration.preparation._register_mcp_tools", unexpected)
+    request = EngineRequest(message="tdd: implement this", working_dir=str(work), approval_mode="plan")
+    setup = await prepare_runtime(request, runtime, services)
+    assert request.ephemeral and request.read_only_tools
+    assert setup.route.pipeline_id is None
+    assert "Plan mode" in setup.system_prompt
+    names = set(services.tool_registry.list_tool_names())
+    assert {"read_file", "grep"} <= names
+    assert not names.intersection({"write_file", "shell", "web_fetch", "web_search", "sub_agent", "todo"})

@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import ipaddress
 import math
 import os
-import socket
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from common import config as common_config
 from common.yaml_utils import YamlConfigError, load_yaml, merge_configs
@@ -17,6 +14,9 @@ from .contracts import (
     LLMProviderConfig,
     LLMTimeouts,
     UnsupportedProviderError,
+)
+from .endpoints import (
+    TRUST_FILE, EndpointTransport, endpoint_for, endpoint_syntax, validate_llm_base_url,
 )
 from .factory import create_llm_client, normalize_provider_name
 from .port import LLMPort
@@ -99,6 +99,13 @@ def _config_layers(platform_path: Path | None = None) -> tuple[dict[str, Any], _
     merged = merge_configs(*layers.values())
     _BASE_MERGE_CACHE = (fingerprint, merged, layers)
     return merged, layers
+
+
+def preview_llm_settings(platform_path: Path, platform_llm: dict[str, Any]) -> dict[str, Any]:
+    """Resolve unsaved platform edits against the same inheritance as a runtime turn."""
+    _, layers = _config_layers(platform_path)
+    merged = merge_configs(layers["environment"], {"llm": platform_llm}, layers["seed"], layers["runtime"])
+    return _mapping(merged.get("llm"), "LLM configuration")
 
 
 def _merged_base_config() -> dict[str, Any]:
@@ -184,48 +191,6 @@ def normalize_legacy_llm_config(llm: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _endpoint_syntax(value: object) -> tuple[str, str]:
-    """Check the URL form offline, without any DNS or model request."""
-    if not isinstance(value, str) or not value.strip():
-        raise YamlConfigError("LLM base_url must be a non-empty string")
-    base_url = value.strip()
-    try:
-        parsed = urlsplit(base_url)
-        _ = parsed.port  # validates malformed and out-of-range ports
-    except ValueError as exc:
-        raise YamlConfigError("Invalid LLM base URL") from exc
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise YamlConfigError("LLM base_url must be an HTTPS URL with a hostname")
-    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-        raise YamlConfigError("LLM base_url must not contain credentials, a query, or a fragment")
-    hostname = parsed.hostname.rstrip(".").lower()
-    if hostname == "localhost" or hostname.endswith(".localhost"):
-        raise YamlConfigError("LLM base_url must not target a private or local IP address")
-
-    return base_url, hostname
-
-
-def validate_llm_base_url(value: object) -> str:
-    """Validate the credential-bearing endpoint used by every LLM entry path."""
-    base_url, hostname = _endpoint_syntax(value)
-    try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)}
-    except socket.gaierror:
-        # Leave unresolved public hostnames to the request path, which can
-        # report a useful transport error. Any address that does resolve must
-        # be public before credentials can be sent to it.
-        return base_url
-
-    for candidate in addresses:
-        try:
-            address = ipaddress.ip_address(candidate)
-        except ValueError:
-            continue
-        if not address.is_global:
-            raise YamlConfigError("LLM base_url must not target a private or local IP address")
-    return base_url
-
-
 def build_llm_client(config: dict) -> LLMPort:
     """Build the normalized LLM Interface from a merged configuration dict.
 
@@ -244,10 +209,11 @@ def build_llm_client(config: dict) -> LLMPort:
     except UnsupportedProviderError as exc:
         raise YamlConfigError(str(exc)) from exc
 
-    base_url = validate_llm_base_url(config.get("base_url"))
+    rule = config.get("_endpoint")
+    base_url = validate_llm_base_url(config.get("base_url"), rule)
 
     required_values = {
-        "api_key": config.get("api_key"),
+        **({"api_key": config.get("api_key")} if rule is None else {}),
         "base_url": base_url,
         "model": config.get("model"),
     }
@@ -314,7 +280,8 @@ def build_llm_client(config: dict) -> LLMPort:
 
     return create_llm_client(LLMProviderConfig(
         provider=provider,
-        api_key=config["api_key"].strip(),
+        api_key=rule.api_key if rule else config["api_key"].strip(),
+        transport=EndpointTransport(base_url, rule),
         base_url=base_url,
         model=config["model"].strip(),
         stream=stream,
@@ -505,11 +472,11 @@ def resolve_llm_config(
     model fields while timeout profiles remain shared.
     """
     merged = merge_configs(_merged_base_config(), session_override or {})
-    return _select_route(merged, _as_usage(usage), model_profile)
+    return _select_route(merged, _as_usage(usage), model_profile, _config_paths()[0])
 
 
 def _select_route(
-    merged: dict[str, Any], selected_usage: LLMUsage, model_profile: str | None
+    merged: dict[str, Any], selected_usage: LLMUsage, model_profile: str | None, data_dir: Path,
 ) -> dict[str, Any]:
     llm = merged.get("llm", merged)
     if not isinstance(llm, dict):
@@ -539,6 +506,12 @@ def _select_route(
     # metadata for truthful model identity responses.
     if "vendor" in llm:
         selected["vendor"] = llm["vendor"]
+    # Not a merged field: profiles, sessions and environment variables cannot
+    # authorize hosts, supply private credentials or override certificate roots.
+    rule = endpoint_for(selected.get("base_url"), data_dir / TRUST_FILE)
+    if rule:
+        selected["_endpoint"] = rule
+        selected["api_key"] = rule.api_key
     selected["timeout"] = _resolve_timeout(llm, selected_usage, route)
     return selected
 
@@ -549,7 +522,9 @@ def interactive_settings(platform_path: Path | None = None) -> tuple[dict[str, A
     to a UI or persist it back into a lower-precedence file.
     """
     merged, layers = _config_layers(platform_path)
-    selected = _select_route(merged, LLMUsage.INTERACTIVE, None)
+    directory = platform_path.parent if platform_path else _config_paths()[0]
+    selected = _select_route(merged, LLMUsage.INTERACTIVE, None, directory)
+    rule = selected.get("_endpoint")
     fields = ("api_key", "base_url", "model")
     missing = [k for k in fields if not isinstance(selected.get(k), str) or not selected[k].strip()]
     sources = {name: "missing" for name in fields}
@@ -564,6 +539,10 @@ def interactive_settings(platform_path: Path | None = None) -> tuple[dict[str, A
             for name in sources:
                 if values.get(name) is not None:
                     sources[name] = source + (".routes.interactive" if routed else "")
+    if rule:
+        sources["api_key"] = "endpoint" if rule.api_key else "none"
+        if "api_key" in missing:
+            missing.remove("api_key")
     try:
         provider = normalize_provider_name(selected.get("provider"))
     except UnsupportedProviderError:
@@ -571,14 +550,14 @@ def interactive_settings(platform_path: Path | None = None) -> tuple[dict[str, A
         missing.append("provider")
     if "base_url" not in missing:
         try:
-            _endpoint_syntax(selected["base_url"])
+            endpoint_syntax(selected["base_url"], rule)
         except YamlConfigError:
             missing.append("base_url")
     public = {
         "configured": not missing,
         "provider": provider,
         "model": "" if "model" in missing else selected["model"].strip(),
-        "has_api_key": "api_key" not in missing,
+        "has_api_key": "api_key" not in missing and bool(selected.get("api_key")),
         "missing": missing,
         "sources": sources,
         "connectivity": "unchecked",

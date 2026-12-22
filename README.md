@@ -41,7 +41,7 @@ those introduces. openSmith spends it on the single agent instead:
 
 ## What It Does
 
-- **Interactive terminal** — a single rich Ink shell (`smith`, `smith daemon`, `smith doctor`) with 24 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and project history with checkpoint previews
+- **Interactive terminal** — a single rich Ink shell (`smith`, `smith daemon`, `smith doctor`) with 25 slash commands, mid-turn steering (`/steer`), parallel read-only `/side` chat (`Ctrl+\`, `/promote`), and project history with checkpoint previews
 - **Skill-based workflows** — choose an installed skill with `/skill teach TDD 是什么？` or let Smith route an action request. Explicit choices respect the session identity and disabled skills.
 - **Skill chains** — requirements research, TDD development, and code review run as gated pipelines with automatic node-level ReAct fallback
 - **Real tools & OS sandbox** — 20 built-in tools (eager core schemas + lazy long-tail schemas), sandboxed shell (macOS Seatbelt / Linux `bwrap`) with live stdout/stderr streaming, Git, web search, local credential Vault (`{{vault:NAME}}`), and MCP servers (stdio / streamable HTTP), behind permission levels, session taint tracking, and unified token/wall-clock/USD turn budgets
@@ -112,6 +112,35 @@ defaults. Platform YAML, the built-in profile and the runtime profile can
 override them in that order. The merged `llm.routes.interactive` overrides the
 base fields. `smith doctor` reports the source and missing fields without making
 a model call. The settings editor only writes fields you change.
+
+### Private models and approvals
+
+Public relays still require HTTPS and a key. To authorize a **private** backend,
+run `smith endpoint add http://127.0.0.1:11434` on the machine running Smith.
+Review the prompt before entering `TRUST HTTP`: HTTP exposes prompts and any
+key to the network. Prefer HTTPS on a LAN. For an enterprise gateway use
+`smith endpoint add https://models.internal:8443 --key --ca-file /absolute/ca.pem`.
+`--key` prompts without echo; omit it for anonymous access. Registration replaces
+the previous grant. The origin excludes the API path.
+
+Open Smith (or `/reconnect`) and use `/config`: set the protocol, full base URL
+(e.g. `http://127.0.0.1:11434/v1` for an OpenAI-compatible server) and model ID.
+**Leave the regular API key blank.** Run `smith endpoint test` for one small,
+real inference call; `smith endpoint list` shows grants without keys and
+`smith endpoint remove <origin>` revokes one. Review the gate and background
+routes too if all inference must stay private.
+
+- `/mode plan [profile]`: local read-only investigation; `/mode approve` accepts
+  only the latest completed plan and starts execution with the **session model**
+  and normal tool approvals. It does not grant Auto privileges.
+- `/mode auto [profile]`: permit ordinary new source/text files and targeted
+  edits inside the workspace. No blanket approval of commands, network, secrets,
+  overwrites, or out-of-workspace actions. Use only in trusted workspaces.
+- `/mode default`: restore the session model and ordinary approvals. Configure
+  named interactive profiles with `/model add <model-id> <profile>` or YAML.
+  Mode choices are independent of provider protocol and never grant endpoint trust.
+
+See the [setup guide](docs/guide/02-快速上手.md) for configuration and limitations.
 
 ### Run
 
@@ -306,7 +335,7 @@ openSmith/
 │   ├── sandbox/                #   OS isolation (macOS Seatbelt, Linux bwrap), live streaming, preflight, doctor
 │   ├── skill/                  #   Skill discovery, loading, and execution
 │   ├── tool/                   #   Tool registry (eager core + lazy schemas), ledger, FileSnapshot rewind, truncation
-│   ├── tests/                  #   1,533 engine tests + eval/ (26-case deterministic replay eval suite)
+│   ├── tests/                  #   1,578 engine tests + eval/ (26-case deterministic replay eval suite)
 │   └── pyproject.toml
 │
 ├── server/                     # Platform layer — FastAPI (51 HTTP/SSE endpoints, 15 services)
@@ -318,12 +347,12 @@ openSmith/
 │   │   ├── utils/              #     5-field cron parser
 │   │   └── main.py             #     ASGI entry point
 │   ├── docs/
-│   ├── tests/                  #   517 server tests
+│   ├── tests/                  #   528 server tests
 │   └── pyproject.toml
 │
-├── shell/                      # Terminal UI — Ink / React (24 slash commands)
+├── shell/                      # Terminal UI — Ink / React (25 slash commands)
 │   ├── bin/smith.js            #   CLI entry point (smith, smith daemon, smith doctor)
-│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 354 tests
+│   ├── src/                    #   Components, transcript rendering, dual-channel store, API bridge, 359 tests
 │   ├── scripts/                #   Test runner
 │   ├── biome.json              #   Lint and format configuration
 │   └── package.json
@@ -370,10 +399,10 @@ disagree, the code wins.
 ## Development
 
 ```bash
-cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,533)
+cd engine && uv run --with pytest --with pytest-asyncio pytest           # Engine tests (1,578)
 cd engine && uv run python -m tests.eval.run_eval --mode replay          # Replay eval scorecard (26 cases)
-cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (517)
-cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (354)
+cd server && uv run --with pytest --with pytest-asyncio pytest           # Server tests (528)
+cd shell  && npm run check && npm run build && npm test                  # Shell lint, build & tests (359)
 python3 docs/check-links.py                                              # Documentation link check
 ```
 

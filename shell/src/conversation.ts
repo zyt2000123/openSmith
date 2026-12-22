@@ -15,6 +15,8 @@ export type ConversationPanel = "welcome" | "chat";
 
 export type EmptyConversation = {
   currentSession: Session | null;
+  approvalMode: "default";
+  modeProfiles: Partial<Record<"plan" | "auto", string>>;
   transcript: TranscriptEntry[];
   turnCount: number;
   toolActivity: ToolActivity;
@@ -44,6 +46,8 @@ export type EmptyConversation = {
 export function createEmptyConversation(panel: ConversationPanel, statusLine: string): EmptyConversation {
   return {
     currentSession: null,
+    approvalMode: "default",
+    modeProfiles: {},
     transcript: [],
     turnCount: 0,
     toolActivity: createToolActivity(),

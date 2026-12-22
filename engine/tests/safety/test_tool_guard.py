@@ -1022,3 +1022,66 @@ def test_concurrent_audit_logs_keep_one_verifiable_chain(tmp_path: Path):
     ]
     assert sequences == [1, 2, 3, 4]
     run_a.close()
+
+
+def test_auto_mode_only_relaxes_ordinary_workspace_edits(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    guard, registry = _workspace_guard(root)
+    target = root / "main.py"
+    target.write_text("original")
+    assert _check_declared(guard, registry, "edit_file", "main.py").approval_required
+    guard.set_approval_mode("auto")
+    for tool, path in [("edit_file", "main.py"), ("write_file", "src/new.py")]:
+        result = _check_declared(guard, registry, tool, path)
+        assert result.allowed and not result.approval_required
+        assert result.rule_id == "auto-workspace-edit"
+    for path in (
+        "main.py", ".env", "../outside.md", ".git/hooks/post-commit", ".github/workflows/test.py",
+        "run.sh", "package.json", "src/AGENTS.md", "SMITH.md", "CLAUDE.md", "node_modules/example/index.js",
+        "requirements.txt", "private/id_rsa.txt", "credentials.txt", "server/secrets.txt",
+    ):
+        result = _check_declared(guard, registry, "write_file", path)
+        assert not result.allowed or result.approval_required
+    target.chmod(0o755)
+    assert _check_declared(guard, registry, "edit_file", "main.py").approval_required
+    child, _ = guard.fork_for_subagent()
+    assert _check_declared(child, registry, "write_file", "sub.py").approval_required
+    for tool, args in [("shell", {"command": "pwd"}), ("web_fetch", {"url": "https://example.org"}),
+                       ("git_ops", {"action": "commit"})]:
+        result = guard.check(registry.normalize_call(ToolCall(id="t", name=tool, arguments=args)))
+        assert not result.allowed or result.approval_required
+
+
+def test_plan_denies_side_effects_even_with_whitelist(tmp_path):
+    guard, registry = _workspace_guard(tmp_path)
+    guard.set_approval_mode("plan")
+    guard.whitelist.allow_file(str(tmp_path / "a.py"))
+    for tool in ("write_file", "edit_file", "shell", "web_fetch", "todo", "git_ops", "sub_agent", "unknown"):
+        result = _check_declared(guard, registry, tool, "a.py")
+        assert not result.allowed and not result.approval_required
+    assert _check_declared(guard, registry, "read_file", "a.py").allowed
+
+
+def test_auto_respects_explicit_policy_taint_and_path_aliases(tmp_path):
+    from engine.safety.rules import SafetyConfig
+    from engine.safety.taint import SessionTaintStore
+
+    guard, registry = _workspace_guard(tmp_path)
+    guard.set_approval_mode("auto")
+    for action in ("deny", "ask"):
+        guard.configure_safety(SafetyConfig.from_profile_config({"safety": {"rules": [
+            {"id": "choice", "tools": ["write_file"], "action": action},
+        ]}}))
+        result = _check_declared(guard, registry, "write_file", "ordinary.md")
+        assert not result.allowed and result.approval_required == (action == "ask")
+    taint = SessionTaintStore()
+    guard.configure_safety(SafetyConfig(), taint_store=taint)
+    (tmp_path / "real").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
+    assert _check_declared(guard, registry, "write_file", "alias/new.md").approval_required
+    taint.record("sensitive_file", "read_file", "test")
+    assert _check_declared(guard, registry, "write_file", "new.md").approval_required
+    for name in ["read_file", "write_file", "edit_file"]:
+        blocked = _check_declared(guard, registry, name, str(Path.home() / ".agent-smith/llm-endpoints.yaml"))
+        assert not blocked.allowed and not blocked.approval_required

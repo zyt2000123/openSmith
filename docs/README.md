@@ -96,7 +96,7 @@ graph LR
 | [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、Replay Eval 评测套件、非目标 | 40.1k 行 |
 | [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 11.1k 行 |
 | [43 · Server](layers/43-Server.md) | 50 个路由端点 + `/api/health`（含 checkpoints/rewind）、15 个 service、并发、`/side`、调度器、鉴权 | 8.0k 行 |
-| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、24 个斜杠命令、双通道 `/side`、`/runs` 项目任务、`/undo` 预览与确认、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 13.4k 行 TS（含测试 20.7k） |
+| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、25 个斜杠命令、双通道 `/side`、`/runs` 项目任务、`/undo` 预览与确认、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 13.4k 行 TS（含测试 20.7k） |
 
 ### project —— 项目治理
 

@@ -485,3 +485,12 @@ async def test_run_event_boundary_stream_order_stress(tmp_path: Path) -> None:
     assert verification.ok
     seqs = [int(record["seq"]) for record in records]
     assert seqs == list(range(1, total + 1))
+
+
+def test_resume_cannot_switch_plan_to_auto_or_change_mode_model(tmp_path):
+    from engine.execution.orchestration.run_state import RunScope
+    store = RunStateStore(tmp_path)
+    store.create("plan-1", agent_id="smith", approval_mode="plan", mode_profile="planner")
+    state = store.get("plan-1")
+    assert state.approval_mode == "plan" and state.mode_profile == "planner"
+    assert RunScope.create(agent_id="smith", approval_mode="auto").mismatched_fields(state) == ["approval_mode", "mode_profile"]

@@ -358,6 +358,23 @@ class SessionRepo:
         rows.reverse()
         return [dict(r) for r in rows]
 
+    _LATEST_PLAN = """
+        SELECT p.content FROM messages p
+        WHERE p.session_id=? AND p.id=? AND p.role='assistant' AND p.kind='plan'
+        AND NOT EXISTS (
+            SELECT 1 FROM messages n WHERE n.session_id=p.session_id AND n.rowid>p.rowid
+        ) AND p.parent_message_id=(
+            SELECT id FROM messages u WHERE u.session_id=p.session_id
+            AND u.role='user' AND u.kind='normal' ORDER BY rowid DESC LIMIT 1
+        )
+    """
+
+    async def latest_plan(self, session_id: str, plan_id: str) -> str | None:
+        """Only the last reply to the current main turn can be accepted."""
+        db = await get_app_db()
+        rows = await db.execute_fetchall(self._LATEST_PLAN, (session_id, plan_id))
+        return rows[0]["content"] if rows else None
+
     async def add_message(
         self,
         session_id: str,
@@ -366,17 +383,25 @@ class SessionRepo:
         *,
         kind: str = "normal",
         parent_message_id: str | None = None,
+        approved_plan_id: str | None = None,
     ) -> dict:
         db = await get_app_db()
         mid = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
+        # Check and insert in one SQLite statement, including when a different
+        # process submits a competing approval or delivers a new reply.
+        sql = "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
+        values = (mid, session_id, role, content, kind, parent_message_id, now)
+        if approved_plan_id:
+            sql += "SELECT ?,?,?,?,?,?,? WHERE EXISTS (" + self._LATEST_PLAN + ")"
+            values += (session_id, approved_plan_id)
+        else:
+            sql += "VALUES (?,?,?,?,?,?,?)"
         async with message_write_slot():
-            await db.execute(
-                "INSERT INTO messages (id, session_id, role, content, kind, parent_message_id, created_at) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (mid, session_id, role, content, kind, parent_message_id, now),
-            )
+            cursor = await db.execute(sql, values)
             await db.commit()
+            if approved_plan_id and cursor.rowcount != 1:
+                raise ValueError("The plan is no longer current")
         return {
             "id": mid,
             "session_id": session_id,
@@ -416,7 +441,7 @@ class SessionRepo:
         return [dict(r) for r in rows]
 
     async def replace_interrupted_reply(
-        self, session_id: str, user_message_id: str, content: str
+        self, session_id: str, user_message_id: str, content: str, *, plan: bool = False,
     ) -> dict:
         """Swap a partial answer only while its user message is still current.
 
@@ -439,9 +464,9 @@ class SessionRepo:
                     (session_id, target[0]["rowid"]),
                 )
                 inserted = await db.execute(
-                    "INSERT INTO messages (id, session_id, role, content, created_at) "
-                    "VALUES (?, ?, 'assistant', ?, ?)",
-                    (mid, session_id, content, now),
+                    "INSERT INTO messages (id, session_id, role, content, created_at, kind, parent_message_id) "
+                    "VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                    (mid, session_id, content, now, "plan" if plan else "normal", user_message_id if plan else None),
                 )
                 if inserted.rowcount != 1:
                     raise RuntimeError("Replacement reply was not written")

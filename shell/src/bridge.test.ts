@@ -712,3 +712,21 @@ test("changing a session model locks out session switches until the patch finish
   assert.equal(store.getState().selectedModelProfile, "fast");
   globalThis.fetch = originalFetch;
 });
+
+test("a Plan session cannot resume an Auto run with write privileges", async () => {
+  const fetch = globalThis.fetch;
+  const store = createAppStore();
+  const calls: string[] = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return Response.json({ run_id: "run-1", session_id: "other-session", status: "incomplete", approval_mode: "auto" });
+  };
+  try {
+    store.getState().set({ approvalMode: "plan", baseUrl: "http://127.0.0.1:8140" });
+    await new NodeBridge(store).resumeRun("run-1");
+    assert.match(store.getState().statusLine, /\/mode auto/);
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.fetch = fetch;
+  }
+});
